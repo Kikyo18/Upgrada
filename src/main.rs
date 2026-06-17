@@ -6,17 +6,60 @@
 mod core;
 mod ui;
 
+use std::rc::Rc;
+
 use gpui::*;
-use gpui_component::Root;
+use gpui_component::{Root, Theme, ThemeSet};
 
 use ui::root_view::AppView;
+
+/// 内置的自定义主题（编译进二进制，用户无需外部文件）。
+///
+/// 改配色只需编辑 `src/theme.json` 后重新编译。文件结构见 shadcn 主题约定：
+/// `themes` 数组里每个条目是一套独立配色，`colors` 里没写的键由库默认值兜底。
+/// 当前内容是从 gpui-component 0.5.1 内置 default-theme.json 原样拷贝（即保持现状）。
+const CUSTOM_THEME: &str = include_str!("theme.json");
+
+/// 套用内置自定义主题。在 `gpui_component::init` 之后、打开窗口之前调用。
+///
+/// 0.5.1 没有 `load_themes_from_str`（那是 main 分支的 API），所以走
+/// `serde_json` 解析出 `ThemeSet` → 取条目 → `apply_config` 这条路。
+fn apply_custom_theme(cx: &mut App) {
+    let set = match serde_json::from_str::<ThemeSet>(CUSTOM_THEME) {
+        Ok(set) => set,
+        Err(e) => {
+            log::error!("解析 theme.json 失败，沿用库默认主题：{e}");
+            return;
+        }
+    };
+
+    let mode = Theme::global(cx).mode;
+    // 选与当前明暗模式匹配的条目；没有则退回第一个。
+    let chosen = set
+        .themes
+        .iter()
+        .find(|t| t.mode == mode)
+        .or_else(|| set.themes.first())
+        .cloned();
+
+    if let Some(config) = chosen {
+        Theme::global_mut(cx).apply_config(&Rc::new(config));
+        log::info!("已套用自定义主题（mode={mode:?}）");
+    } else {
+        log::warn!("theme.json 中没有任何主题条目，沿用库默认主题");
+    }
+}
 
 fn main() {
     env_logger::init();
 
-    Application::new().run(|cx: &mut App| {
+    Application::new()
+        .with_assets(ui::assets::Assets)
+        .run(|cx: &mut App| {
         // 使用任何 GPUI Component 功能前必须调用。
         gpui_component::init(cx);
+        // 套用内置自定义主题（改 src/theme.json 即可换配色）。
+        apply_custom_theme(cx);
 
         cx.open_window(WindowOptions::default(), |window, cx| {
             let view = cx.new(|cx| AppView::new(window, cx));

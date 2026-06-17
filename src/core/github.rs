@@ -123,6 +123,7 @@ mod tests {
             name: None,
             published_at: None,
             assets: names.iter().map(|n| asset(n)).collect(),
+            body: None,
         }
     }
 

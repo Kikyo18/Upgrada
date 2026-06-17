@@ -4,9 +4,10 @@ use gpui::*;
 use gpui_component::{
     WindowExt,
     button::Button,
-    h_flex,
+    h_flex, v_flex,
     notification::Notification,
     progress::Progress,
+    scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
 };
 
@@ -62,6 +63,15 @@ impl ToolTableDelegate {
     pub fn check_all(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         for ix in 0..self.rows.len() {
             self.trigger(ix, Mode::Check, window, cx);
+        }
+    }
+
+    /// 对所有有新版本的行执行更新。
+    pub fn update_all(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        for ix in 0..self.rows.len() {
+            if matches!(self.rows[ix].status, ToolStatus::UpdateAvailable) {
+                self.trigger(ix, Mode::Update, window, cx);
+            }
         }
     }
 
@@ -131,14 +141,25 @@ impl TableDelegate for ToolTableDelegate {
             1 => div()
                 .child(row.tool.current_tag.clone().unwrap_or_else(|| "-".into()))
                 .into_any_element(),
-            2 => div()
-                .child(
-                    row.latest
-                        .as_ref()
-                        .map(|r| r.tag_name.clone())
-                        .unwrap_or_else(|| "-".into()),
-                )
-                .into_any_element(),
+            2 => {
+                // "最新版本"列：有 release 时可点击查看 notes
+                if let Some(release) = &row.latest {
+                    let tag = release.tag_name.clone();
+                    let body = release.body.clone();
+                    let slug = row.tool.slug();
+                    div()
+                        .child(
+                            Button::new(("release-notes", row_ix))
+                                .label(tag.clone())
+                                .on_click(cx.listener(move |_this, _ev, window, cx| {
+                                    show_release_notes(window, cx, &slug, &tag, body.as_deref());
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div().child("-").into_any_element()
+                }
+            }
             3 => render_status(&row.status).into_any_element(),
             4 => div()
                 .child(row.tool.last_checked.clone().unwrap_or_else(|| "—".into()))
@@ -174,6 +195,30 @@ fn render_status(s: &ToolStatus) -> Div {
         }
         other => div().child(status_text(other)),
     }
+}
+
+/// 弹出对话框显示 release notes。
+fn show_release_notes(window: &mut Window, cx: &mut App, slug: &str, tag: &str, body: Option<&str>) {
+    let title = SharedString::from(format!("{} {}", slug, tag));
+    let content = SharedString::from(body.unwrap_or("（无 release notes）").to_string());
+
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        dialog
+            .title(title.clone())
+            .alert()
+            .width(px(600.))
+            .child(
+                v_flex()
+                    .p_4()
+                    .max_h(px(400.))
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(content.clone())
+                    )
+            )
+    });
 }
 
 fn status_text(s: &ToolStatus) -> String {

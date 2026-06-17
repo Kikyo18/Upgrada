@@ -43,6 +43,12 @@ pub struct AppConfig {
     /// 主题（"light"/"dark"），None 时跟随默认。
     #[serde(default)]
     pub theme: Option<String>,
+    /// 下载镜像前缀（如 "https://ghproxy.com/"），为空时直接用 GitHub。
+    #[serde(default)]
+    pub mirror_prefix: Option<String>,
+    /// 自动检查频率："never"/"startup"/"hourly"/"daily"，None 时不自动检查。
+    #[serde(default)]
+    pub auto_check: Option<String>,
 }
 
 /// GitHub API：单个 release 的信息（仅取所需字段）。
@@ -55,6 +61,9 @@ pub struct ReleaseInfo {
     pub published_at: Option<String>,
     #[serde(default)]
     pub assets: Vec<AssetInfo>,
+    /// Release notes（markdown）。
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 /// GitHub API：release 下的单个资源文件。
