@@ -1,0 +1,33 @@
+[package]
+name = "aforager"
+version = "0.1.0"
+edition = "2024"
+description = "GitHub release 工具更新管家 / GitHub release update manager"
+
+# 引擎：crates.io 的 Zed 官方 gpui 0.2.2 + gpui-component 0.5.1（二者确定兼容，已实测 Corner/Application 等都在）。
+# 不用 gpui-ce：经查证 gpui-ce 锁定 zed 5/31 快照，gpui-component 用 zed 6/12，flex_grow 等 API 对不齐，无法直接组合。
+[dependencies]
+gpui = "0.2.2"
+gpui-component = "0.5.1"
+ureq = "3"
+zip = "2"
+flate2 = "1"
+tar = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+anyhow = "1"
+semver = "1"
+smol = "2"
+log = "0.4"
+env_logger = "0.11"
+
+# 发布构建调优：不动引擎，尽量压小二进制 → 减少映射进内存的代码段。
+# 注意：GPU 合成器的内存地板（D3D11 device / swapchain / atlas / 驱动映射）不受这些影响。
+[profile.release]
+opt-level = "s"     # 优先体积（"z" 更小但可能伤流畅度，故取 "s"）
+lto = "fat"         # 全程序 LTO：跨 crate 死代码消除，gpui / gpui-component 这一大坨也会瘦
+codegen-units = 1   # 单一代码生成单元，优化更彻底（编译更慢）
+strip = true        # 去除符号表
+# panic = "abort"   # 可选：再砍掉 unwind 表。gpui 主循环不靠 catch_unwind（仅测试用），
+                    # 但开启后任意后台任务 panic 会直接终止整个进程而非仅任务失败 —— 取稳定，默认关闭
