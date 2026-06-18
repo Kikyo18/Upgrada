@@ -21,6 +21,12 @@ semver = "1"
 smol = "2"
 log = "0.4"
 env_logger = "0.11"
+os_info = "3.15.0"
+
+# Windows 专属：读注册表取 DisplayVersion（如 24H2）补全系统展示串。
+# 已在依赖树里（gpui 传递依赖 0.5.3），此处显式声明防漂移；非 Windows 不编译。
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
 
 # 发布构建调优：不动引擎，尽量压小二进制 → 减少映射进内存的代码段。
 # 注意：GPU 合成器的内存地板（D3D11 device / swapchain / atlas / 驱动映射）不受这些影响。

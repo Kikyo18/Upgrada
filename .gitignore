@@ -3,3 +3,6 @@
 *.log*
 /reference
 /tmp
+/.claude
+/.codex
+/.trellis

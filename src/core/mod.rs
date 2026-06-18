@@ -3,6 +3,8 @@ pub mod downloader;
 pub mod extractor;
 pub mod github;
 pub mod models;
+pub mod platform;
+pub mod source;
 pub mod timefmt;
 pub mod version;
 

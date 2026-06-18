@@ -11,8 +11,8 @@ use gpui_component::{
     table::{Column, TableDelegate, TableState},
 };
 
-use crate::core::models::{ReleaseInfo, TrackedTool};
-use crate::core::{config, downloader, extractor, github, timefmt, version};
+use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
+use crate::core::{config, downloader, extractor, github, source, timefmt, version};
 
 /// 触发模式：仅检查（不下载）或检查并更新。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,19 +44,22 @@ pub struct ToolRow {
 pub struct ToolTableDelegate {
     pub rows: Vec<ToolRow>,
     columns: Vec<Column>,
+    /// 配置文件路径（入口算好后传入），后台持久化时用。
+    config_path: PathBuf,
 }
 
 impl ToolTableDelegate {
-    pub fn new() -> Self {
+    pub fn new(config_path: PathBuf) -> Self {
         let columns = vec![
-            Column::new("tool", "工具").width(px(220.)),
+            Column::new("tool", "工具").width(px(200.)),
+            Column::new("source", "来源").width(px(90.)),
             Column::new("current", "当前版本").width(px(110.)),
             Column::new("latest", "最新版本").width(px(110.)),
-            Column::new("status", "状态").width(px(180.)),
+            Column::new("status", "状态").width(px(170.)),
             Column::new("checked", "上次检查").width(px(170.)),
             Column::new("action", "操作").width(px(90.)),
         ];
-        Self { rows: Vec::new(), columns }
+        Self { rows: Vec::new(), columns, config_path }
     }
 
     /// 对所有行做一次「仅检查」。
@@ -100,18 +103,26 @@ impl ToolTableDelegate {
         ) {
             return;
         }
+        // 手动源不联网检查。
+        if matches!(row.tool.source, UpdateSource::Manual) {
+            return;
+        }
 
-        let owner = row.tool.owner.clone();
-        let repo = row.tool.repo.clone();
+        let name = row.tool.name.clone();
+        let source = row.tool.source.clone();
         let install_dir = row.tool.install_dir.clone();
         let pattern = row.tool.asset_pattern.clone();
         let current = row.tool.current_version.clone();
+        let config_path = self.config_path.clone();
 
         row.status = ToolStatus::Checking;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            run_update(this, cx, mode, row_ix, owner, repo, install_dir, pattern, current).await;
+            run_update(
+                this, cx, mode, row_ix, name, source, install_dir, pattern, current, config_path,
+            )
+            .await;
         })
         .detach();
     }
@@ -137,34 +148,35 @@ impl TableDelegate for ToolTableDelegate {
     ) -> impl IntoElement {
         let row = &self.rows[row_ix];
         match col_ix {
-            0 => div().child(row.tool.slug()).into_any_element(),
-            1 => div()
-                .child(row.tool.current_tag.clone().unwrap_or_else(|| "-".into()))
+            0 => div().child(row.tool.display_name()).into_any_element(),
+            1 => div().child(row.tool.source.kind_label()).into_any_element(),
+            2 => div()
+                .child(row.tool.current_tag.clone().unwrap_or_else(|| "—".into()))
                 .into_any_element(),
-            2 => {
+            3 => {
                 // "最新版本"列：有 release 时可点击查看 notes
                 if let Some(release) = &row.latest {
                     let tag = release.tag_name.clone();
                     let body = release.body.clone();
-                    let slug = row.tool.slug();
+                    let name = row.tool.display_name();
                     div()
                         .child(
                             Button::new(("release-notes", row_ix))
                                 .label(tag.clone())
                                 .on_click(cx.listener(move |_this, _ev, window, cx| {
-                                    show_release_notes(window, cx, &slug, &tag, body.as_deref());
+                                    show_release_notes(window, cx, &name, &tag, body.as_deref());
                                 })),
                         )
                         .into_any_element()
                 } else {
-                    div().child("-").into_any_element()
+                    div().child("—").into_any_element()
                 }
             }
-            3 => render_status(&row.status).into_any_element(),
-            4 => div()
+            4 => render_status(&row.status).into_any_element(),
+            5 => div()
                 .child(row.tool.last_checked.clone().unwrap_or_else(|| "—".into()))
                 .into_any_element(),
-            5 => div()
+            6 => div()
                 .child(
                     Button::new(("update", row_ix))
                         .label("更新")
@@ -260,20 +272,21 @@ fn push_note(cx: &mut AsyncWindowContext, slug: &str, note: Notification) {
     let _ = cx.update(|window, cx| window.push_notification(note, cx));
 }
 
-/// 持久化某工具的版本/检查时间（后台 load→改→save，按 owner/repo 定位）。
+/// 持久化某工具的版本/检查时间（后台 load→改→save，按 source + install_dir 定位）。
 async fn persist(
-    owner: String,
-    repo: String,
+    config_path: PathBuf,
+    source: UpdateSource,
+    install_dir: PathBuf,
     tag: Option<String>,
     ver: Option<String>,
     checked: Option<String>,
 ) {
     let _ = smol::unblock(move || {
-        let mut cfg = config::load().unwrap_or_default();
+        let mut cfg = config::load(&config_path).unwrap_or_default();
         if let Some(t) = cfg
             .tools
             .iter_mut()
-            .find(|t| t.owner == owner && t.repo == repo)
+            .find(|t| t.source == source && t.install_dir == install_dir)
         {
             if tag.is_some() {
                 t.current_tag = tag;
@@ -285,7 +298,7 @@ async fn persist(
                 t.last_checked = checked;
             }
         }
-        config::save(&cfg)
+        config::save(&cfg, &config_path)
     })
     .await;
 }
@@ -297,19 +310,19 @@ async fn run_update(
     cx: &mut AsyncWindowContext,
     mode: Mode,
     row_ix: usize,
-    owner: String,
-    repo: String,
+    name: String,
+    source: UpdateSource,
     install_dir: PathBuf,
     pattern: Option<String>,
     current: Option<String>,
+    config_path: PathBuf,
 ) {
-    let slug = format!("{owner}/{repo}");
+    let slug = name.clone();
 
     // 1. 获取最新 release（阻塞 → unblock）。
     let release = {
-        let owner = owner.clone();
-        let repo = repo.clone();
-        match smol::unblock(move || github::fetch_latest_release(&owner, &repo)).await {
+        let source = source.clone();
+        match smol::unblock(move || source::fetch_latest(&source)).await {
             Ok(r) => r,
             Err(e) => {
                 set_status(&this, cx, row_ix, ToolStatus::Error(format!("{e:#}")));
@@ -343,7 +356,15 @@ async fn run_update(
     });
 
     // 两种模式都记录「检查时间」。
-    persist(owner.clone(), repo.clone(), None, None, checked_at.clone()).await;
+    persist(
+        config_path.clone(),
+        source.clone(),
+        install_dir.clone(),
+        None,
+        None,
+        checked_at.clone(),
+    )
+    .await;
 
     if mode == Mode::Check {
         if !up_to_date {
@@ -385,7 +406,8 @@ async fn run_update(
     };
 
     // 3. 流式下载（unbounded channel 回报进度，producer 在 unblock 里立即开跑）。
-    let tmp = std::env::temp_dir().join(format!("aforager-{owner}-{repo}-{asset_name}"));
+    let safe_name = slug.replace(['/', '\\', ':'], "-");
+    let tmp = std::env::temp_dir().join(format!("aforager-{safe_name}-{asset_name}"));
     let (tx, rx) = smol::channel::unbounded::<downloader::Progress>();
     let dl = {
         let url = url.clone();
@@ -453,8 +475,9 @@ async fn run_update(
     });
 
     persist(
-        owner,
-        repo,
+        config_path,
+        source,
+        install_dir,
         Some(latest_tag.clone()),
         Some(normalized),
         checked_at,

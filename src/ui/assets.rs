@@ -31,6 +31,7 @@ macro_rules! icon {
 const ICONS: &[(&str, &[u8])] = &[
     icon!("logo"),     // Logo 块：package-check
     icon!("home"),     // 工具
+    icon!("library"),  // 库
     icon!("settings"), // 设置
     icon!("info"),     // 关于
 ];
@@ -59,7 +60,13 @@ mod tests {
     /// 导航栏引用的图标路径必须都能从资源源加载到非空字节，否则渲染空白。
     #[test]
     fn nav_icons_present() {
-        for path in ["icons/logo.svg", "icons/home.svg", "icons/settings.svg", "icons/info.svg"] {
+        for path in [
+            "icons/logo.svg",
+            "icons/home.svg",
+            "icons/library.svg",
+            "icons/settings.svg",
+            "icons/info.svg",
+        ] {
             let bytes = Assets.load(path).unwrap();
             assert!(bytes.is_some_and(|b| !b.is_empty()), "缺失图标：{path}");
         }
