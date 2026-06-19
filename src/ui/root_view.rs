@@ -17,6 +17,7 @@ use gpui_component::{
 };
 
 use crate::core::{config, platform, source, models::{InstallDir, TrackedTool, UpdateSource}};
+use crate::ui::tool_card::ToolCard;
 use crate::ui::tool_table::{ToolRow, ToolStatus, ToolTableDelegate};
 
 /// 更新源的类型选项（添加表单的下拉值）。
@@ -117,6 +118,24 @@ impl AppView {
             delegate.rows.push(ToolRow::new(tool.clone()));
         }
         let table = cx.new(|cx| TableState::new(delegate, window, cx));
+
+        // 为每行建一张有状态的 ⋯ 高级卡。卡需 `WeakEntity<TableState>` 回流触发更新，
+        // 而表在 delegate 之后才建，故在此（表建好后）按行同序回填 `cards`。
+        let weak = table.downgrade();
+        table.update(cx, |t, cx| {
+            for ix in 0..t.delegate().rows.len() {
+                let (src, tag, name) = {
+                    let r = &t.delegate().rows[ix];
+                    (
+                        r.tool.source.clone(),
+                        r.tool.current_tag.clone(),
+                        r.tool.display_name(),
+                    )
+                };
+                let card = cx.new(|_| ToolCard::new(weak.clone(), ix, src, tag, name));
+                t.delegate_mut().cards.push(card);
+            }
+        });
 
         // 添加工具表单的输入框。
         let tool_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("展示名，如 ripgrep"));
@@ -454,8 +473,18 @@ impl AppView {
             last_checked: None,
         };
         self.config.tools.push(tool.clone());
+        let weak = self.table.downgrade();
         self.table.update(cx, |t, cx| {
+            // 新行索引 = 追加前的行数；卡与行同序 push，保证 cards[row_ix] 对齐。
+            let ix = t.delegate().rows.len();
+            let (src, tag, name) = (
+                tool.source.clone(),
+                tool.current_tag.clone(),
+                tool.display_name(),
+            );
             t.delegate_mut().rows.push(ToolRow::new(tool));
+            let card = cx.new(|_| ToolCard::new(weak.clone(), ix, src, tag, name));
+            t.delegate_mut().cards.push(card);
             cx.notify();
         });
         // 清空表单（便于连续添加）。

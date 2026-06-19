@@ -12,17 +12,16 @@ use gpui_component::{
     popover::Popover,
     progress::Progress,
     scroll::ScrollableElement,
-    switch::Switch,
     table::{Column, TableDelegate, TableState},
     tag::Tag,
-    tooltip::Tooltip,
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
 use crate::core::{config, downloader, extractor, github, source, timefmt, version};
+use crate::ui::tool_card::ToolCard;
 
 /// 触发模式：仅检查（不下载）或检查并更新。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Check,
     Update,
@@ -42,27 +41,12 @@ pub enum ToolStatus {
     Error(String),
 }
 
-/// ⋯ 高级卡当前显示的面板（卡内多级切换）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CardPanel {
-    Main,
-    Versions,
-    Notes,
-}
-
+/// 表格里的一行：被追踪工具 + 运行态状态 + 最近一次检测到的 release。
+/// （⋯ 高级卡的 UI 状态已迁入 `ToolCard`，本结构不再持有副本。）
 pub struct ToolRow {
     pub tool: TrackedTool,
     pub status: ToolStatus,
     pub latest: Option<ReleaseInfo>,
-    // —— ⋯ 高级卡的 UI 选项（本轮只存状态、不接通实际逻辑，见各 TODO）——
-    /// 更新行为：true=仅检查（不下载），false=下载并安装。
-    pub mode_check: bool,
-    /// 更新前备份。TODO：接通备份逻辑。
-    pub backup: bool,
-    /// 测试版通道（含 pre-release）。TODO：接通 select_asset / fetch 预发布。
-    pub beta: bool,
-    /// ⋯ 卡当前面板。
-    card_panel: CardPanel,
 }
 
 impl ToolRow {
@@ -71,16 +55,14 @@ impl ToolRow {
             tool,
             status: ToolStatus::Idle,
             latest: None,
-            mode_check: false,
-            backup: false,
-            beta: false,
-            card_panel: CardPanel::Main,
         }
     }
 }
 
 pub struct ToolTableDelegate {
     pub rows: Vec<ToolRow>,
+    /// 每行对应一张有状态的 ⋯ 高级卡（与 `rows` 平行、同序；append-only 下索引稳定）。
+    pub cards: Vec<Entity<ToolCard>>,
     columns: Vec<Column>,
     /// 配置文件路径（入口算好后传入），后台持久化时用。
     config_path: PathBuf,
@@ -97,13 +79,18 @@ impl ToolTableDelegate {
             Column::new("checked", "上次检查").width(px(170.)),
             Column::new("action", "操作").width(px(90.)),
         ];
-        Self { rows: Vec::new(), columns, config_path }
+        Self {
+            rows: Vec::new(),
+            cards: Vec::new(),
+            columns,
+            config_path,
+        }
     }
 
     /// 对所有行做一次「仅检查」。
     pub fn check_all(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         for ix in 0..self.rows.len() {
-            self.trigger(ix, Mode::Check, window, cx);
+            self.trigger(ix, Mode::Check, None, window, cx);
         }
     }
 
@@ -111,7 +98,7 @@ impl ToolTableDelegate {
     pub fn update_all(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         for ix in 0..self.rows.len() {
             if matches!(self.rows[ix].status, ToolStatus::UpdateAvailable) {
-                self.trigger(ix, Mode::Update, window, cx);
+                self.trigger(ix, Mode::Update, None, window, cx);
             }
         }
     }
@@ -120,6 +107,8 @@ impl ToolTableDelegate {
     ///
     /// - `Mode::Check`：检测最新版本并记录 `last_checked`，不下载。
     /// - `Mode::Update`：检测 → 下载 → 解压 → 落版本。
+    /// - `target`：`None` 装/查最新（现行行为）；`Some(tag)` 在 `Update` 时安装指定 tag
+    ///   对应的 release（「用此版 / 回退」），从 `list_releases` 里按 tag 取。
     ///
     /// 铁律：所有 UI 状态变更都在 `this.update`（主线程 async 上下文）里完成；
     /// 阻塞 IO（GitHub 请求 / 下载 / 解压）一律丢进 `smol::unblock` 的线程池。
@@ -128,6 +117,7 @@ impl ToolTableDelegate {
         &mut self,
         row_ix: usize,
         mode: Mode,
+        target: Option<String>,
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
@@ -159,6 +149,7 @@ impl ToolTableDelegate {
         cx.spawn_in(window, async move |this, cx| {
             run_update(
                 this, cx, mode, row_ix, name, source, install_dir, pattern, current, config_path,
+                target,
             )
             .await;
         })
@@ -226,11 +217,10 @@ impl TableDelegate for ToolTableDelegate {
                 .child(row.tool.last_checked.clone().unwrap_or_else(|| "—".into()))
                 .into_any_element(),
             6 => {
-                // ⋯ 高级卡 + 快捷「更新」按钮。
+                // ⋯ 高级卡（有状态子视图 Entity<ToolCard>）+ 快捷「更新」按钮。
                 let is_avail = matches!(row.status, ToolStatus::UpdateAvailable);
-                let mode_check = row.mode_check;
-                let backup = row.backup;
-                let beta = row.beta;
+                // Popover 内容只渲染该行的卡克隆；卡自持状态、点击经自身 cx.listener 生效。
+                let card = self.cards.get(row_ix).cloned();
 
                 h_flex()
                     .gap_1()
@@ -240,98 +230,16 @@ impl TableDelegate for ToolTableDelegate {
                             .label("更新")
                             .map(|b| if is_avail { b.primary() } else { b })
                             .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.delegate_mut().trigger(row_ix, Mode::Update, window, cx);
+                                this.delegate_mut().trigger(row_ix, Mode::Update, None, window, cx);
                             })),
                     )
-                    .child(
-                        Popover::new(("popover", row_ix))
-                            .trigger(Button::new(("kebab", row_ix)).label("⋯"))
-                            .content(move |_state, window, cx_inner| {
-                                // TODO: PopoverState 上下文无法直接访问 TableDelegate；
-                                // 需改用 shared callback / global state / 或重构为带状态的面板组件。
-                                // 本轮先做纯展示（开关状态反映 row 字段，但点击暂不生效）。
-
-                                v_flex()
-                                    .gap_3()
-                                    .p_3()
-                                    .w(px(320.))
-                                    .child(
-                                        v_flex()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        h_flex()
-                                                            .flex_1()
-                                                            .gap_1()
-                                                            .p_1()
-                                                            .rounded_md()
-                                                            .bg(cx_inner.theme().secondary)
-                                                            .child(
-                                                                Button::new(("mode-install", row_ix))
-                                                                    .label("下载并安装")
-                                                                    .map(|b| if !mode_check { b.primary() } else { b.ghost() }),
-                                                            )
-                                                            .child(
-                                                                Button::new(("mode-check", row_ix))
-                                                                    .label("仅检查")
-                                                                    .map(|b| if mode_check { b.primary() } else { b.ghost() }),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        Button::new(("mode-tip", row_ix))
-                                                            .label("?")
-                                                            .child(
-                                                                Tooltip::new(if mode_check {
-                                                                    "只比对版本、取最新日志,不下载文件（对应「检查」）。"
-                                                                } else {
-                                                                    "检测 → 下载平台资源 → 解压到安装目录。"
-                                                                })
-                                                                .build(window, cx_inner),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        Switch::new(("backup", row_ix))
-                                                            .checked(backup)
-                                                            .label("更新前备份")
-                                                            .tooltip("更新前先把安装目录打包到 backup/，更新失败可一键回滚。"),
-                                                    )
-                                                    .flex_1(),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        Switch::new(("beta", row_ix))
-                                                            .checked(beta)
-                                                            .label("测试版通道")
-                                                            .tooltip("允许更新到 pre-release 预发布版本（含 beta / rc）。"),
-                                                    )
-                                                    .flex_1(),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new(("nav-versions", row_ix))
-                                                            .label("选择版本 →"),
-                                                    )
-                                                    .child(
-                                                        Button::new(("nav-notes", row_ix))
-                                                            .label("更新日志 →"),
-                                                    ),
-                                            ),
-                                    )
-                            }),
-                    )
+                    .when_some(card, |this, card| {
+                        this.child(
+                            Popover::new(("popover", row_ix))
+                                .trigger(Button::new(("kebab", row_ix)).label("⋯"))
+                                .content(move |_state, _window, _cx| card.clone()),
+                        )
+                    })
                     .into_any_element()
             }
             _ => div().into_any_element(),
@@ -387,7 +295,7 @@ impl TableDelegate for ToolTableDelegate {
                             "icons/down.svg"
                         }))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
-                            this.delegate_mut().trigger(row_ix, Mode::Update, window, cx);
+                            this.delegate_mut().trigger(row_ix, Mode::Update, None, window, cx);
                         })),
                 )
             })
@@ -395,7 +303,7 @@ impl TableDelegate for ToolTableDelegate {
                 PopupMenuItem::new(if is_idle { "检查更新" } else { "仅检查更新" })
                     .icon(Icon::empty().path("icons/refresh.svg"))
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.delegate_mut().trigger(row_ix, Mode::Check, window, cx);
+                        this.delegate_mut().trigger(row_ix, Mode::Check, None, window, cx);
                     })),
             )
             .separator()
@@ -521,7 +429,13 @@ fn render_status(s: &ToolStatus, row_ix: usize, cx: &App) -> AnyElement {
 }
 
 /// 弹出对话框显示 release notes。
-fn show_release_notes(window: &mut Window, cx: &mut App, slug: &str, tag: &str, body: Option<&str>) {
+pub(crate) fn show_release_notes(
+    window: &mut Window,
+    cx: &mut App,
+    slug: &str,
+    tag: &str,
+    body: Option<&str>,
+) {
     let title = SharedString::from(format!("{} {}", slug, tag));
     let content = SharedString::from(body.unwrap_or("（无 release notes）").to_string());
 
@@ -615,6 +529,11 @@ async fn persist(
 }
 
 /// 完整的检测/更新流程（运行在 `spawn_in` 出来的 async 任务里）。
+///
+/// `target`：`None` 走「最新」分支（fetch_latest，含 up_to_date 早退）；`Some(tag)` 且
+/// `mode==Update` 时走「显式选版」分支——从 `list_releases` 按 tag 取对应 release，跳过
+/// up_to_date 早退（用户主动装/回退），不覆盖「最新版本」列。两分支拿到 `release` 后
+/// 共用「选包 → 下载 → 解压 → 落版本」尾段。
 #[allow(clippy::too_many_arguments)]
 async fn run_update(
     this: WeakEntity<TableState<ToolTableDelegate>>,
@@ -627,11 +546,49 @@ async fn run_update(
     pattern: Option<String>,
     current: Option<String>,
     config_path: PathBuf,
+    target: Option<String>,
 ) {
     let slug = name.clone();
+    // 显式选版只在「更新」模式生效；「仅检查」始终查最新。
+    let target = target.filter(|_| mode == Mode::Update);
+    log::info!("run_update：{slug} mode={mode:?} target={target:?}");
 
-    // 1. 获取最新 release（阻塞 → unblock）。
-    let release = {
+    // 1. 获取目标 release（阻塞 → unblock）。
+    //    - 显式选版：从 list_releases 里按 tag 找。
+    //    - 否则：fetch_latest（现行「装最新」）。
+    let explicit = target.is_some();
+    let release = if let Some(tag) = target.clone() {
+        let source = source.clone();
+        match smol::unblock(move || source::list_releases(&source)).await {
+            Ok(list) => match list.into_iter().find(|r| r.tag_name == tag) {
+                Some(r) => r,
+                None => {
+                    set_status(
+                        &this,
+                        cx,
+                        row_ix,
+                        ToolStatus::Error(format!("未找到版本 {tag}")),
+                    );
+                    push_note(
+                        cx,
+                        &slug,
+                        Notification::error(SharedString::from(format!("{slug}：未找到版本 {tag}"))),
+                    );
+                    return;
+                }
+            },
+            Err(e) => {
+                set_status(&this, cx, row_ix, ToolStatus::Error(format!("{e:#}")));
+                push_note(
+                    cx,
+                    &slug,
+                    Notification::error(SharedString::from(format!("{e:#}")))
+                        .title(SharedString::from(format!("{slug} 列出版本失败"))),
+                );
+                return;
+            }
+        }
+    } else {
         let source = source.clone();
         match smol::unblock(move || source::fetch_latest(&source)).await {
             Ok(r) => r,
@@ -648,48 +605,71 @@ async fn run_update(
         }
     };
 
-    let latest_tag = release.tag_name.clone();
-    let up_to_date = version::is_up_to_date(current.as_deref(), &latest_tag);
+    let installed_tag = release.tag_name.clone();
     let checked_at = timefmt::now_utc_string();
 
-    // 写入最新版本 + 检查时间 + 初步状态。
-    let _ = this.update(cx, |t, cx| {
-        if let Some(row) = t.delegate_mut().rows.get_mut(row_ix) {
-            row.latest = Some(release.clone());
-            row.tool.last_checked = checked_at.clone();
-            row.status = if up_to_date {
-                ToolStatus::UpToDate
-            } else {
-                ToolStatus::UpdateAvailable
-            };
+    if explicit {
+        // 显式选版：只记录检查时间，不覆盖「最新版本」列，不做 up_to_date 早退。
+        let _ = this.update(cx, |t, cx| {
+            if let Some(row) = t.delegate_mut().rows.get_mut(row_ix) {
+                row.tool.last_checked = checked_at.clone();
+            }
+            cx.notify();
+        });
+        persist(
+            config_path.clone(),
+            source.clone(),
+            install_dir.clone(),
+            None,
+            None,
+            checked_at.clone(),
+        )
+        .await;
+        // 直接进入安装尾段。
+    } else {
+        let up_to_date = version::is_up_to_date(current.as_deref(), &installed_tag);
+
+        // 写入最新版本 + 检查时间 + 初步状态。
+        let _ = this.update(cx, |t, cx| {
+            if let Some(row) = t.delegate_mut().rows.get_mut(row_ix) {
+                row.latest = Some(release.clone());
+                row.tool.last_checked = checked_at.clone();
+                row.status = if up_to_date {
+                    ToolStatus::UpToDate
+                } else {
+                    ToolStatus::UpdateAvailable
+                };
+            }
+            cx.notify();
+        });
+
+        // 两种模式都记录「检查时间」。
+        persist(
+            config_path.clone(),
+            source.clone(),
+            install_dir.clone(),
+            None,
+            None,
+            checked_at.clone(),
+        )
+        .await;
+
+        if mode == Mode::Check {
+            if !up_to_date {
+                push_note(
+                    cx,
+                    &slug,
+                    Notification::info(SharedString::from(format!(
+                        "{slug} 有新版本 {installed_tag}"
+                    ))),
+                );
+            }
+            return;
         }
-        cx.notify();
-    });
 
-    // 两种模式都记录「检查时间」。
-    persist(
-        config_path.clone(),
-        source.clone(),
-        install_dir.clone(),
-        None,
-        None,
-        checked_at.clone(),
-    )
-    .await;
-
-    if mode == Mode::Check {
-        if !up_to_date {
-            push_note(
-                cx,
-                &slug,
-                Notification::info(SharedString::from(format!("{slug} 有新版本 {latest_tag}"))),
-            );
+        if up_to_date {
+            return;
         }
-        return;
-    }
-
-    if up_to_date {
-        return;
     }
 
     // 2. 选出匹配当前平台的资源。
@@ -775,10 +755,10 @@ async fn run_update(
     }
 
     // 5. 成功：写入当前版本，置「已最新」。
-    let normalized = version::normalize(&latest_tag);
+    let normalized = version::normalize(&installed_tag);
     let _ = this.update(cx, |t, cx| {
         if let Some(row) = t.delegate_mut().rows.get_mut(row_ix) {
-            row.tool.current_tag = Some(latest_tag.clone());
+            row.tool.current_tag = Some(installed_tag.clone());
             row.tool.current_version = Some(normalized.clone());
             row.status = ToolStatus::UpToDate;
         }
@@ -789,7 +769,7 @@ async fn run_update(
         config_path,
         source,
         install_dir,
-        Some(latest_tag.clone()),
+        Some(installed_tag.clone()),
         Some(normalized),
         checked_at,
     )
@@ -797,6 +777,6 @@ async fn run_update(
     push_note(
         cx,
         &slug,
-        Notification::success(SharedString::from(format!("{slug} 已更新到 {latest_tag}"))),
+        Notification::success(SharedString::from(format!("{slug} 已更新到 {installed_tag}"))),
     );
 }
