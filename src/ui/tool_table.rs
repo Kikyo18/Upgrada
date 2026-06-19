@@ -14,6 +14,7 @@ use gpui_component::{
     scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
     tag::Tag,
+    text::TextView,
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
@@ -264,7 +265,7 @@ impl TableDelegate for ToolTableDelegate {
         // 打开类动作的目标（在建菜单时一次性算好，闭包里直接用）。
         let install_dir = row.tool.install_dir.clone();
         let repo_url = row.tool.source.repo_url();
-        let release_url = row.tool.source.latest_release_url();
+        let release_list_url = row.tool.source.releases_url();
 
         // 顶部标题行：名称 + 版本态（未检查 / 已最新 / 当前→最新）。
         let header = if is_idle {
@@ -328,12 +329,12 @@ impl TableDelegate for ToolTableDelegate {
                     }))
             })
             .item({
-                let release_url = release_url.clone();
-                PopupMenuItem::new("打开最新 release 页")
+                let release_list_url = release_list_url.clone();
+                PopupMenuItem::new("打开 release 列表")
                     .icon(Icon::empty().path("icons/ext.svg"))
-                    .disabled(is_idle || release_url.is_none())
+                    .disabled(release_list_url.is_none())
                     .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                        if let Some(u) = &release_url {
+                        if let Some(u) = &release_list_url {
                             cx.open_url(u);
                         }
                     }))
@@ -438,8 +439,10 @@ pub(crate) fn show_release_notes(
 ) {
     let title = SharedString::from(format!("{} {}", slug, tag));
     let content = SharedString::from(body.unwrap_or("（无 release notes）").to_string());
+    // markdown 视图的稳定 id（按 slug/tag 区分，使不同 notes 各持自己的解析状态）。
+    let md_id = SharedString::from(format!("release-notes/{slug}/{tag}"));
 
-    window.open_dialog(cx, move |dialog, _window, _cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         dialog
             .title(title.clone())
             .alert()
@@ -449,11 +452,12 @@ pub(crate) fn show_release_notes(
                     .p_4()
                     .max_h(px(400.))
                     .overflow_y_scrollbar()
+                    // GitHub release notes 是 markdown，交给 TextView 解析渲染。
                     .child(
-                        div()
-                            .text_sm()
-                            .child(content.clone())
-                    )
+                        TextView::markdown(md_id.clone(), content.clone(), window, cx)
+                            .w_full()
+                            .selectable(true),
+                    ),
             )
     });
 }

@@ -55,14 +55,14 @@ impl UpdateSource {
         }
     }
 
-    /// 「最新 release」网页地址（右键「打开最新 release 页」用）。
+    /// release 列表页网址（右键「打开 release 列表」用）。
     ///
-    /// GitHub/Gitee 用 `.../releases/latest`；GitLab 用 `.../-/releases`；
+    /// GitHub/Gitee 用 `.../releases`；GitLab 用 `.../-/releases`；
     /// `Website`/`Manual` 无对应页面，返回 `None`。
-    pub fn latest_release_url(&self) -> Option<String> {
+    pub fn releases_url(&self) -> Option<String> {
         match self {
             UpdateSource::GitHub { .. } | UpdateSource::Gitee { .. } => {
-                self.repo_url().map(|u| format!("{u}/releases/latest"))
+                self.repo_url().map(|u| format!("{u}/releases"))
             }
             UpdateSource::GitLab { .. } => self.repo_url().map(|u| format!("{u}/-/releases")),
             UpdateSource::Website { .. } | UpdateSource::Manual => None,
@@ -228,25 +228,25 @@ mod tests {
     }
 
     #[test]
-    fn latest_release_url_per_source() {
+    fn releases_url_per_source() {
         assert_eq!(
             UpdateSource::GitHub { owner: "BurntSushi".into(), repo: "ripgrep".into() }
-                .latest_release_url(),
-            Some("https://github.com/BurntSushi/ripgrep/releases/latest".into())
+                .releases_url(),
+            Some("https://github.com/BurntSushi/ripgrep/releases".into())
         );
         assert_eq!(
             UpdateSource::GitLab { host: "gitlab.com".into(), project: "g/p".into() }
-                .latest_release_url(),
+                .releases_url(),
             Some("https://gitlab.com/g/p/-/releases".into())
         );
-        assert_eq!(UpdateSource::Manual.latest_release_url(), None);
+        assert_eq!(UpdateSource::Manual.releases_url(), None);
         assert_eq!(
             UpdateSource::Website {
                 url: "https://x".into(),
                 version_regex: None,
                 asset_regex: None,
             }
-            .latest_release_url(),
+            .releases_url(),
             None
         );
     }

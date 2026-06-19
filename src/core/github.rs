@@ -1,10 +1,12 @@
 //! GitHub API：获取最新 release + 选择匹配当前平台的资源。
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 
 use crate::core::models::{AssetInfo, ReleaseInfo};
 
 const USER_AGENT: &str = concat!("aForager/", env!("CARGO_PKG_VERSION"));
+// GitHub REST API 日期版本；升级前需核对官方 breaking changes。
+const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// 获取 `owner/repo` 的最新 release（不含预发布/草稿）。
 pub fn fetch_latest_release(owner: &str, repo: &str) -> Result<ReleaseInfo> {
@@ -12,7 +14,7 @@ pub fn fetch_latest_release(owner: &str, repo: &str) -> Result<ReleaseInfo> {
     let mut resp = ureq::get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(404) => anyhow!("该仓库没有 release（404）"),
@@ -41,7 +43,7 @@ pub fn list_releases(owner: &str, repo: &str) -> Result<Vec<ReleaseInfo>> {
     let mut resp = ureq::get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(404) => anyhow!("该仓库不存在或无 releases（404）"),

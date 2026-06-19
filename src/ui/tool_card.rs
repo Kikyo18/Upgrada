@@ -18,11 +18,13 @@ use gpui_component::{
     switch::Switch,
     table::TableState,
     tag::Tag,
+    text::TextView,
     v_flex,
 };
 
 use crate::core::models::{ReleaseInfo, UpdateSource};
 use crate::core::{source, version};
+use crate::ui::help_hint::{HelpHintHost, HelpHintPlacement, help_hint};
 use crate::ui::tool_table::{Mode, ToolTableDelegate, show_release_notes};
 
 /// ⋯ 卡当前显示的面板（卡内多级切换；本轮无切换动画，直接按此渲染）。
@@ -73,6 +75,18 @@ pub struct ToolCard {
     releases: ReleasesState,
     /// 日志面板当前选中的版本 tag。
     notes_tag: Option<String>,
+    /// 当前悬停的 `?` 提示键（即时悬停提示用；`None`=无）。
+    hovered_tip: Option<&'static str>,
+}
+
+impl HelpHintHost for ToolCard {
+    fn active_help_hint(&self) -> Option<&'static str> {
+        self.hovered_tip
+    }
+
+    fn set_active_help_hint(&mut self, key: Option<&'static str>) {
+        self.hovered_tip = key;
+    }
 }
 
 impl ToolCard {
@@ -96,6 +110,7 @@ impl ToolCard {
             target_tag: None,
             releases: ReleasesState::NotLoaded,
             notes_tag: None,
+            hovered_tip: None,
         }
     }
 
@@ -220,17 +235,17 @@ impl ToolCard {
                             })),
                     ),
             )
-            .child(
-                Button::new("seg-tip")
-                    .label("?")
-                    .xsmall()
-                    .ghost()
-                    .tooltip(if mode_check {
-                        "只比对版本、取最新日志，不下载文件（对应「检查」）。"
-                    } else {
-                        "检测 → 下载平台资源 → 解压到安装目录。"
-                    }),
-            );
+            .child(help_hint(
+                self,
+                "seg",
+                if mode_check {
+                    "只比对版本、取最新日志，不下载文件（对应「检查」）。"
+                } else {
+                    "检测 → 下载平台资源 → 解压到安装目录。"
+                },
+                HelpHintPlacement::OpenLeft,
+                cx,
+            ));
 
         // 两个开关（备份 / 测试版通道）。
         let switches = v_flex()
@@ -250,15 +265,13 @@ impl ToolCard {
                                     .text_color(muted),
                             )
                             .child(div().text_sm().child("更新前备份"))
-                            .child(
-                                Button::new("tip-backup")
-                                    .label("?")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(
-                                        "更新前先把安装目录打包到 backup/，更新失败可一键回滚。",
-                                    ),
-                            ),
+                            .child(help_hint(
+                                self,
+                                "backup",
+                                "更新前先把安装目录打包到 backup/，更新失败可一键回滚。",
+                                HelpHintPlacement::OpenRight,
+                                cx,
+                            )),
                     )
                     .child(
                         Switch::new("backup")
@@ -285,15 +298,13 @@ impl ToolCard {
                             )
                             .child(div().text_sm().child("测试版通道"))
                             .child(Tag::warning().small().rounded_full().child("BETA"))
-                            .child(
-                                Button::new("tip-beta")
-                                    .label("?")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(
-                                        "允许更新到 pre-release 预发布版本（含 beta / rc）。",
-                                    ),
-                            ),
+                            .child(help_hint(
+                                self,
+                                "beta",
+                                "允许更新到 pre-release 预发布版本（含 beta / rc）。",
+                                HelpHintPlacement::OpenRight,
+                                cx,
+                            )),
                     )
                     .child(
                         Switch::new("beta").checked(self.beta).on_click(cx.listener(
@@ -601,7 +612,7 @@ impl ToolCard {
     }
 
     // ---------------- 更新日志面板 ----------------
-    fn render_notes(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_notes(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
@@ -667,10 +678,13 @@ impl ToolCard {
                     let title = sel
                         .map(|r| format!("{} {}", self.name, r.tag_name))
                         .unwrap_or_default();
+                    let sel_tag = sel.map(|r| r.tag_name.clone()).unwrap_or_default();
                     let body_text = sel
                         .and_then(|r| r.body.clone())
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "（无 release notes）".into());
+                    // GitHub notes 是 markdown，交给 TextView 解析；id 按选中 tag 区分。
+                    let md_id = SharedString::from(format!("card-notes/{}/{}", self.name, sel_tag));
 
                     let notes = div()
                         .id("nbody")
@@ -686,10 +700,9 @@ impl ToolCard {
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child(SharedString::from(body_text)),
+                                    TextView::markdown(md_id, body_text, window, cx)
+                                        .w_full()
+                                        .selectable(true),
                                 ),
                         )
                         .overflow_y_scrollbar();
