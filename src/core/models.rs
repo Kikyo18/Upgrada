@@ -177,6 +177,12 @@ pub struct ReleaseInfo {
     /// Release notes（markdown）。
     #[serde(default)]
     pub body: Option<String>,
+    /// 是否预发布（beta/rc 等）。`/releases/latest` 恒为 false；列表接口据此过滤「测试版通道」。
+    #[serde(default)]
+    pub prerelease: bool,
+    /// 该 release 的网页地址（供「打开 release 页」等用，列表接口才有）。
+    #[serde(default)]
+    pub html_url: Option<String>,
 }
 
 /// GitHub API：release 下的单个资源文件。

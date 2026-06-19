@@ -23,6 +23,20 @@ pub fn fetch_latest(source: &UpdateSource) -> Result<ReleaseInfo> {
     }
 }
 
+/// 按更新源列出全部 release（含预发布）。
+///
+/// 与 `fetch_latest` 同构：目前只有 `GitHub` 接通（调 `github::list_releases`），其余变体返回
+/// 明确的「暂未实现」错误。供 UI 的「选择版本 / 更新日志 / 含测试版」用。
+pub fn list_releases(source: &UpdateSource) -> Result<Vec<ReleaseInfo>> {
+    match source {
+        UpdateSource::GitHub { owner, repo } => github::list_releases(owner, repo),
+        UpdateSource::GitLab { .. } => bail!("GitLab 源暂未实现"),
+        UpdateSource::Gitee { .. } => bail!("Gitee 源暂未实现"),
+        UpdateSource::Website { .. } => bail!("网站解析源暂未实现"),
+        UpdateSource::Manual => bail!("手动源不支持列出版本"),
+    }
+}
+
 /// 解析一条「更新地址」URL 成 `UpdateSource`。
 ///
 /// 按域名识别托管平台并拆出 owner/repo（或 project）。识别不了时返回 `None`，
@@ -128,5 +142,12 @@ mod tests {
     fn unimplemented_sources_error() {
         assert!(fetch_latest(&UpdateSource::Manual).is_err());
         assert!(fetch_latest(&UpdateSource::Gitee { owner: "a".into(), repo: "b".into() }).is_err());
+        // list_releases 与 fetch_latest 同构：非 GitHub 源同样返回错误。
+        assert!(list_releases(&UpdateSource::Manual).is_err());
+        assert!(list_releases(&UpdateSource::GitLab {
+            host: "gitlab.com".into(),
+            project: "g/p".into()
+        })
+        .is_err());
     }
 }
