@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use gpui_component::{
-    ActiveTheme, Icon, IndexPath, Root, WindowExt,
+    ActiveTheme, Icon, IndexPath, Root, Theme, ThemeMode, WindowExt,
     badge::Badge,
     button::{Button, ButtonVariants},
     description_list::{DescriptionList, DescriptionItem},
@@ -99,9 +99,22 @@ impl AppView {
             }
         }
 
+        // 应用持久化的主题偏好（None 跟随系统默认；light/dark 两套配色已在 main 启动时填好）。
+        match config.theme.as_deref() {
+            Some("light") => {
+                Theme::change(ThemeMode::Light, Some(window), cx);
+                log::info!("应用持久化主题：light");
+            }
+            Some("dark") => {
+                Theme::change(ThemeMode::Dark, Some(window), cx);
+                log::info!("应用持久化主题：dark");
+            }
+            _ => {}
+        }
+
         let mut delegate = ToolTableDelegate::new(config_path.clone());
         for tool in &config.tools {
-            delegate.rows.push(ToolRow { tool: tool.clone(), status: ToolStatus::Idle, latest: None });
+            delegate.rows.push(ToolRow::new(tool.clone()));
         }
         let table = cx.new(|cx| TableState::new(delegate, window, cx));
 
@@ -442,7 +455,7 @@ impl AppView {
         };
         self.config.tools.push(tool.clone());
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().rows.push(ToolRow { tool, status: ToolStatus::Idle, latest: None });
+            t.delegate_mut().rows.push(ToolRow::new(tool));
             cx.notify();
         });
         // 清空表单（便于连续添加）。
@@ -481,6 +494,18 @@ impl AppView {
         self.nav_anim_from = self.current_page;
         self.nav_anim_seq = self.nav_anim_seq.wrapping_add(1);
         self.current_page = page;
+        cx.notify();
+    }
+
+    /// 切换明暗主题：翻转当前模式 → `Theme::change` 即时套用 → 写回 `config.theme` 持久化。
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to_dark = !cx.theme().is_dark();
+        let mode = if to_dark { ThemeMode::Dark } else { ThemeMode::Light };
+        Theme::change(mode, Some(window), cx);
+        self.config.theme = Some(if to_dark { "dark" } else { "light" }.to_string());
+        if let Err(e) = config::save(&self.config, &self.config_path) {
+            log::error!("保存主题偏好失败: {e:#}");
+        }
         cx.notify();
     }
 
@@ -638,14 +663,19 @@ impl AppView {
                 h_flex()
                     .gap_2()
                     .p_2()
+                    .items_center()
                     .child(
                         Button::new("toggle-add-tool")
                             .primary()
                             .label(if self.show_add_tool { "收起" } else { "添加工具" })
+                            .when(!self.show_add_tool, |b| {
+                                b.icon(Icon::empty().path("icons/plus.svg"))
+                            })
                             .on_click(cx.listener(|this, _ev, window, cx| this.toggle_add_tool(window, cx))),
                     )
                     .child(
                         Button::new("check-all")
+                            .icon(Icon::empty().path("icons/refresh.svg"))
                             .label("全部检查")
                             .on_click(cx.listener(|this, _ev, window, cx| this.check_all(window, cx))),
                     )
@@ -653,6 +683,18 @@ impl AppView {
                         Button::new("update-all")
                             .label("更新全部")
                             .on_click(cx.listener(|this, _ev, window, cx| this.update_all(window, cx))),
+                    )
+                    // 右侧：明暗主题切换（图标随当前模式：暗→太阳，亮→月亮）。
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("toggle-theme")
+                            .ghost()
+                            .icon(Icon::empty().path(if cx.theme().is_dark() {
+                                "icons/sun.svg"
+                            } else {
+                                "icons/moon.svg"
+                            }))
+                            .on_click(cx.listener(|this, _ev, window, cx| this.toggle_theme(window, cx))),
                     ),
             )
             // 添加工具内联面板（展开 + 淡入）。
@@ -802,7 +844,7 @@ impl AppView {
                 v_flex()
                     .gap_2()
                     .mt_4()
-                    .child(div().text_sm().text_color(gpui::rgb(0x999999)).child("注：主题切换和自动检查功能暂未实现"))
+                    .child(div().text_sm().text_color(gpui::rgb(0x999999)).child("注：自动检查功能暂未实现（主题切换在工具页右上角）"))
             )
     }
 

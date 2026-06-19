@@ -9,7 +9,7 @@ mod ui;
 use std::rc::Rc;
 
 use gpui::*;
-use gpui_component::{Root, Theme, ThemeSet};
+use gpui_component::{Root, Theme, ThemeMode, ThemeSet};
 
 use ui::root_view::AppView;
 
@@ -23,7 +23,8 @@ const CUSTOM_THEME: &str = include_str!("theme.json");
 /// 套用内置自定义主题。在 `gpui_component::init` 之后、打开窗口之前调用。
 ///
 /// 0.5.1 没有 `load_themes_from_str`（那是 main 分支的 API），所以走
-/// `serde_json` 解析出 `ThemeSet` → 取条目 → `apply_config` 这条路。
+/// `serde_json` 解析出 `ThemeSet` → 把 light/dark 两套分别写进 `Theme` 的对应槽 →
+/// 用 `Theme::change` 套用当前模式。两槽都填好，运行时切换明暗才保留自定义配色。
 fn apply_custom_theme(cx: &mut App) {
     let set = match serde_json::from_str::<ThemeSet>(CUSTOM_THEME) {
         Ok(set) => set,
@@ -33,21 +34,30 @@ fn apply_custom_theme(cx: &mut App) {
         }
     };
 
-    let mode = Theme::global(cx).mode;
-    // 选与当前明暗模式匹配的条目；没有则退回第一个。
-    let chosen = set
-        .themes
-        .iter()
-        .find(|t| t.mode == mode)
-        .or_else(|| set.themes.first())
-        .cloned();
-
-    if let Some(config) = chosen {
-        Theme::global_mut(cx).apply_config(&Rc::new(config));
-        log::info!("已套用自定义主题（mode={mode:?}）");
-    } else {
-        log::warn!("theme.json 中没有任何主题条目，沿用库默认主题");
+    // 分别填入 light/dark 槽。
+    let mut filled = 0;
+    for config in &set.themes {
+        let rc = Rc::new(config.clone());
+        match config.mode {
+            ThemeMode::Light => {
+                Theme::global_mut(cx).light_theme = rc;
+                filled += 1;
+            }
+            ThemeMode::Dark => {
+                Theme::global_mut(cx).dark_theme = rc;
+                filled += 1;
+            }
+        }
     }
+    if filled == 0 {
+        log::warn!("theme.json 中没有任何主题条目，沿用库默认主题");
+        return;
+    }
+
+    // 按当前模式套用对应槽（启动初始模式跟随系统；用户偏好在 AppView 启动时覆盖）。
+    let mode = Theme::global(cx).mode;
+    Theme::change(mode, None, cx);
+    log::info!("已套用自定义主题（mode={mode:?}）");
 }
 
 fn main() {

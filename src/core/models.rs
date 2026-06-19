@@ -39,6 +39,35 @@ impl UpdateSource {
             UpdateSource::Manual => "Manual",
         }
     }
+
+    /// 仓库 / 项目主页 URL（右键「打开仓库主页」用）。`Manual` 无网址返回 `None`。
+    pub fn repo_url(&self) -> Option<String> {
+        match self {
+            UpdateSource::GitHub { owner, repo } => {
+                Some(format!("https://github.com/{owner}/{repo}"))
+            }
+            UpdateSource::Gitee { owner, repo } => {
+                Some(format!("https://gitee.com/{owner}/{repo}"))
+            }
+            UpdateSource::GitLab { host, project } => Some(format!("https://{host}/{project}")),
+            UpdateSource::Website { url, .. } => Some(url.clone()),
+            UpdateSource::Manual => None,
+        }
+    }
+
+    /// 「最新 release」网页地址（右键「打开最新 release 页」用）。
+    ///
+    /// GitHub/Gitee 用 `.../releases/latest`；GitLab 用 `.../-/releases`；
+    /// `Website`/`Manual` 无对应页面，返回 `None`。
+    pub fn latest_release_url(&self) -> Option<String> {
+        match self {
+            UpdateSource::GitHub { .. } | UpdateSource::Gitee { .. } => {
+                self.repo_url().map(|u| format!("{u}/releases/latest"))
+            }
+            UpdateSource::GitLab { .. } => self.repo_url().map(|u| format!("{u}/-/releases")),
+            UpdateSource::Website { .. } | UpdateSource::Manual => None,
+        }
+    }
 }
 
 /// 持久化：被追踪的一个工具。
@@ -159,4 +188,60 @@ pub struct AssetInfo {
     pub size: u64,
     #[serde(default)]
     pub content_type: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_url_per_source() {
+        assert_eq!(
+            UpdateSource::GitHub { owner: "BurntSushi".into(), repo: "ripgrep".into() }.repo_url(),
+            Some("https://github.com/BurntSushi/ripgrep".into())
+        );
+        assert_eq!(
+            UpdateSource::Gitee { owner: "foo".into(), repo: "bar".into() }.repo_url(),
+            Some("https://gitee.com/foo/bar".into())
+        );
+        assert_eq!(
+            UpdateSource::GitLab { host: "gitlab.com".into(), project: "group/sub/proj".into() }
+                .repo_url(),
+            Some("https://gitlab.com/group/sub/proj".into())
+        );
+        assert_eq!(
+            UpdateSource::Website {
+                url: "https://example.com/tool".into(),
+                version_regex: None,
+                asset_regex: None,
+            }
+            .repo_url(),
+            Some("https://example.com/tool".into())
+        );
+        assert_eq!(UpdateSource::Manual.repo_url(), None);
+    }
+
+    #[test]
+    fn latest_release_url_per_source() {
+        assert_eq!(
+            UpdateSource::GitHub { owner: "BurntSushi".into(), repo: "ripgrep".into() }
+                .latest_release_url(),
+            Some("https://github.com/BurntSushi/ripgrep/releases/latest".into())
+        );
+        assert_eq!(
+            UpdateSource::GitLab { host: "gitlab.com".into(), project: "g/p".into() }
+                .latest_release_url(),
+            Some("https://gitlab.com/g/p/-/releases".into())
+        );
+        assert_eq!(UpdateSource::Manual.latest_release_url(), None);
+        assert_eq!(
+            UpdateSource::Website {
+                url: "https://x".into(),
+                version_regex: None,
+                asset_regex: None,
+            }
+            .latest_release_url(),
+            None
+        );
+    }
 }

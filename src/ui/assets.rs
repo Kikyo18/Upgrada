@@ -27,13 +27,44 @@ macro_rules! icon {
     };
 }
 
-/// 当前内置的图标集合（仅左侧导航栏用到的几枚）。
+/// 当前内置的图标集合。
+///
+/// 前 5 枚是左侧导航栏用;其余对齐 `design/my.html` 的 `<symbol>` 集——工具栏、状态、
+/// 右键菜单与后续 ⋯ 卡(子任务 tool-card-view)都从这里取图标。新增图标只需把 SVG
+/// 放进 `assets/icons/` 再在此登记一行。
 const ICONS: &[(&str, &[u8])] = &[
+    // —— 左侧导航 ——
     icon!("logo"),     // Logo 块：package-check
     icon!("home"),     // 工具
     icon!("library"),  // 库
     icon!("settings"), // 设置
     icon!("info"),     // 关于
+    // —— 通用动作 / 工具栏 ——
+    icon!("box"),     // 包裹
+    icon!("down"),    // 下载并安装
+    icon!("refresh"), // 检查更新
+    icon!("rotate"),  // 重新安装
+    icon!("plus"),    // 添加
+    icon!("ext"),     // 外链（仓库 / release 页）
+    icon!("arrow"),   // 当前 → 最新
+    // —— 主题切换 ——
+    icon!("sun"),  // 浅色
+    icon!("moon"), // 深色
+    // —— ⋯ 卡 / 面板导航（供 tool-card-view 复用）——
+    icon!("chev"),  // 展开（下）
+    icon!("chevL"), // 返回（左）
+    icon!("chevR"), // 进入（右）
+    icon!("save"),  // 更新前备份
+    icon!("flask"), // 测试版通道
+    icon!("note"),  // 更新日志
+    icon!("clock"), // 选择版本
+    icon!("dots"),  // 行尾 ⋯（kebab）
+    icon!("x"),     // 关闭
+    // —— 右键菜单管理项 ——
+    icon!("folder"), // 在资源管理器中打开
+    icon!("edit"),   // 编辑
+    icon!("eyeoff"), // 忽略此版本
+    icon!("trash"),  // 从列表移除
 ];
 
 impl AssetSource for Assets {
@@ -67,6 +98,15 @@ mod tests {
             "icons/settings.svg",
             "icons/info.svg",
         ] {
+            let bytes = Assets.load(path).unwrap();
+            assert!(bytes.is_some_and(|b| !b.is_empty()), "缺失图标：{path}");
+        }
+    }
+
+    /// 登记进 `ICONS` 表的每个路径都必须能加载到非空字节（防止登记了但漏放文件）。
+    #[test]
+    fn all_registered_icons_loadable() {
+        for (path, _) in ICONS {
             let bytes = Assets.load(path).unwrap();
             assert!(bytes.is_some_and(|b| !b.is_empty()), "缺失图标：{path}");
         }
