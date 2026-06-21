@@ -70,6 +70,39 @@ impl UpdateSource {
     }
 }
 
+/// 候选可执行文件（目录扫描结果）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExeCandidate {
+    /// 文件名，如 "rg.exe"
+    pub name: String,
+    /// 相对路径，如 "顶层目录" / "bin/"
+    pub sub_path: String,
+    /// 文件大小，如 "2.4 MB"
+    pub size: Option<String>,
+}
+
+/// 本地版本探测方式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProbeMethod {
+    /// PE 文件资源读取（Windows）
+    PE,
+    /// 执行程序获取版本输出
+    Exec,
+}
+
+/// 本地版本探测结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    /// 探测到的版本号
+    pub version: String,
+    /// 探测方式
+    pub method: ProbeMethod,
+    /// Exec 方式的命令行参数（如 "--version"）
+    pub flag: Option<String>,
+    /// 探测时间，如 "2026-06-21 14:30"
+    pub timestamp: String,
+}
+
 /// 持久化：被追踪的一个工具。
 ///
 /// 新模型以**本地安装路径**为锚点：`install_dir` 是工具已在的位置（也兼作下载更新时的
@@ -95,6 +128,15 @@ pub struct TrackedTool {
     /// 最近一次检查时间（ISO8601 字符串）。
     #[serde(default)]
     pub last_checked: Option<String>,
+    /// 目录扫描得到的候选可执行文件（单个 / 多个 / 空）。
+    #[serde(default)]
+    pub exes: Vec<ExeCandidate>,
+    /// 选定的目标程序文件名（用于版本探测）。
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// 本地版本探测结果（首次添加时探测，之后手动刷新）。
+    #[serde(default)]
+    pub probe: Option<ProbeResult>,
 }
 
 impl TrackedTool {

@@ -57,6 +57,14 @@ fn apply_custom_theme(cx: &mut App) {
     // 按当前模式套用对应槽（启动初始模式跟随系统；用户偏好在 AppView 启动时覆盖）。
     let mode = Theme::global(cx).mode;
     Theme::change(mode, None, cx);
+
+    // Phase 1: 全局旋钮对齐设计稿（字号/圆角）
+    let theme = Theme::global_mut(cx);
+    theme.font_size = px(13.0);        // 设计稿基准 13px
+    theme.mono_font_size = px(12.0);   // 等宽 12px
+    theme.radius = px(8.0);            // 默认圆角 8px
+    theme.radius_lg = px(12.0);        // 大圆角 12px
+
     log::info!("已套用自定义主题（mode={mode:?}）");
 }
 

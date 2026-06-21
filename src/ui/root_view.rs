@@ -11,6 +11,7 @@ use gpui_component::{
     dialog::DialogButtonProps,
     input::{Input, InputState},
     link::Link,
+    notification::Notification,
     select::{Select, SelectState},
     table::{Table, TableState},
     h_flex, v_flex,
@@ -72,6 +73,21 @@ pub struct AppView {
     show_add_tool: bool,
     /// 工具面板展开动画的重播序号（每次打开 +1，让动画从头播）。
     add_tool_seq: usize,
+    // 「编辑工具」居中模态表单
+    /// 编辑表单是否展开（居中模态）
+    show_edit_modal: bool,
+    /// 当前编辑的工具索引（None = 添加新工具，Some(idx) = 编辑已有工具）
+    edit_tool_idx: Option<usize>,
+    edit_name_input: Entity<InputState>,
+    edit_dir_input: Entity<InputState>,
+    edit_repo_input: Entity<InputState>,
+    edit_pattern_input: Entity<InputState>,
+    /// 编辑表单的源类型下拉
+    edit_source_kind_select: Entity<SelectState<Vec<SharedString>>>,
+    /// 目标程序下拉是否展开（多 exe 时）
+    edit_exe_expanded: bool,
+    /// 高级折叠区（资源匹配）是否展开
+    edit_adv_expanded: bool,
     // 设置页
     mirror_input: Entity<InputState>,
     /// 设置页选「默认安装目录」的下拉（值为目录库条目的名称）。
@@ -89,6 +105,44 @@ impl AppView {
             .unwrap_or_else(|_| PathBuf::from("config.json"));
         let mut config = config::load(&config_path).unwrap_or_default();
         log::info!("从配置加载了 {} 个工具", config.tools.len());
+
+        // TODO(gui-rewrite): 演示用假数据 - 展示三种目标程序状态
+        // 状态1：单exe锁定（ripgrep）
+        if let Some(tool) = config.tools.iter_mut().find(|t| t.name.contains("ripgrep") || t.name.contains("rg")) {
+            if tool.exes.is_empty() {
+                tool.exes = vec![crate::core::models::ExeCandidate {
+                    name: "rg.exe".to_string(),
+                    sub_path: "顶层目录".to_string(),
+                    size: Some("2.4 MB".to_string()),
+                }];
+                tool.entry = Some("rg.exe".to_string());
+                tool.probe = Some(crate::core::models::ProbeResult {
+                    version: "14.1.0".to_string(),
+                    method: crate::core::models::ProbeMethod::PE,
+                    flag: None,
+                    timestamp: "2026-06-22 10:30".to_string(),
+                });
+            }
+        }
+        // 状态2：多exe下拉（bat）- 如果配置里没有bat就不演示
+        if let Some(tool) = config.tools.iter_mut().find(|t| t.name.contains("bat")) {
+            if tool.exes.is_empty() {
+                tool.exes = vec![
+                    crate::core::models::ExeCandidate {
+                        name: "bat.exe".to_string(),
+                        sub_path: "顶层目录".to_string(),
+                        size: Some("3.1 MB".to_string()),
+                    },
+                    crate::core::models::ExeCandidate {
+                        name: "bat.exe".to_string(),
+                        sub_path: "bin/".to_string(),
+                        size: Some("3.1 MB".to_string()),
+                    },
+                ];
+                tool.entry = Some("bat.exe".to_string());
+            }
+        }
+        // 状态3：未扫描（zoxide） - exes为空，保持默认
 
         // 首次缺失则探测平台并写回（Q6：首次缺失才探测）。
         if config.platform.is_none() {
@@ -147,7 +201,7 @@ impl AppView {
         // 源类型下拉，默认 GitHub。
         let kind_names: Vec<SharedString> = SOURCE_KINDS.iter().map(|s| SharedString::from(*s)).collect();
         let source_kind_select = cx.new(|cx| {
-            SelectState::new(kind_names, Some(IndexPath::new(0)), window, cx)
+            SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx)
         });
 
         // 目录库的名称列表（设置页默认目录下拉用）+ 默认目录对应的初始选中项。
@@ -182,6 +236,15 @@ impl AppView {
         let lib_desc_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("描述（可选），如 命令行工具"));
 
+        // 编辑表单的输入框
+        let edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("工具名称"));
+        let edit_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("安装目录"));
+        let edit_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 https://github.com/owner/repo"));
+        let edit_pattern_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空自动匹配，或填写子串/正则"));
+        let edit_source_kind_select = cx.new(|cx| {
+            SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx)
+        });
+
         Self {
             config,
             config_path,
@@ -197,6 +260,15 @@ impl AppView {
             source_kind_select,
             show_add_tool: false,
             add_tool_seq: 0,
+            show_edit_modal: false,
+            edit_tool_idx: None,
+            edit_name_input,
+            edit_dir_input,
+            edit_repo_input,
+            edit_pattern_input,
+            edit_source_kind_select,
+            edit_exe_expanded: false,
+            edit_adv_expanded: false,
             mirror_input,
             default_dir_select,
             lib_name_input,
@@ -471,6 +543,10 @@ impl AppView {
             current_tag: None,
             current_version: None,
             last_checked: None,
+            // TODO(gui-rewrite): 实际扫描目录得到 exes
+            exes: Vec::new(),
+            entry: None,
+            probe: None,
         };
         self.config.tools.push(tool.clone());
         let weak = self.table.downgrade();
@@ -571,11 +647,817 @@ impl AppView {
         cx.notify();
     }
 
-    /// 统计有新版本的工具数量。
+    /// 渲染编辑表单（居中模态）。
+    fn render_edit_modal(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_new = self.edit_tool_idx.is_none();
+        let title = if is_new { "添加工具" } else { "编辑工具" };
+
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let radius_lg = theme.radius_lg;
+
+        // 遮罩层 + 对话框容器
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.5))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _window, cx| {
+                this.close_edit_modal(cx);
+            }))
+            .child(
+                // 对话框（阻止点击事件冒泡到遮罩层）
+                div()
+                    .w(px(560.))
+                    .max_h(relative(0.9))
+                    .bg(bg)
+                    .rounded(radius_lg)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_ev, _window, _cx| {
+                        // Do nothing to prevent click from propagating
+                    })
+                    .child(
+                        v_flex()
+                            .size_full()
+                            // 头部：标题 + 关闭按钮
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .p_4()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(title)
+                                    )
+                                    .child(
+                                        Button::new("close-edit")
+                                            .ghost()
+                                            .icon(Icon::empty().path("icons/x.svg"))
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.close_edit_modal(cx);
+                                            }))
+                                    )
+                            )
+                            // 滚动体：表单内容
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_y_hidden()
+                                    .overflow_x_hidden()
+                                    .child(self.render_edit_form(cx))
+                            )
+                            // 底部：取消 / 保存按钮
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(
+                                        Button::new("cancel-edit")
+                                            .ghost()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.close_edit_modal(cx);
+                                            }))
+                                    )
+                                    .child(
+                                        Button::new("save-edit")
+                                            .primary()
+                                            .label("保存")
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.save_edit_form(window, cx);
+                                            }))
+                                    )
+                            )
+                    )
+            )
+    }
+
+    /// 渲染编辑表单内容。
+    fn render_edit_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tool = self.edit_tool_idx.and_then(|idx| self.config.tools.get(idx));
+
+        v_flex()
+            .gap_4()
+            .p_4()
+            // 名称
+            .child(self.render_form_field("名称", &self.edit_name_input, None))
+            // 安装目录
+            .child(self.render_form_field_with_browse("安装目录", &self.edit_dir_input))
+            // 目标程序（三种状态）
+            .child(self.render_entry_field(tool, cx))
+            // 探测结果回显
+            .child(self.render_probe_box(tool, cx))
+            // 更新源段控
+            .child(self.render_source_segment(cx))
+            // 仓库URL
+            .child(self.render_repo_url_field(cx))
+            // 高级折叠区：资源匹配
+            .child(self.render_asset_matching(tool, cx))
+    }
+
+    /// 渲染普通表单字段（标签 + 输入框）。
+    fn render_form_field(
+        &self,
+        label: &'static str,
+        input: &Entity<InputState>,
+        hint: Option<&'static str>,
+    ) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child(label))
+            .when_some(hint, |this, h| {
+                this.child(div().text_xs().text_color(gpui::rgb(0x999999)).child(h))
+            })
+            .child(Input::new(input))
+    }
+
+    /// 渲染带浏览按钮的表单字段。
+    fn render_form_field_with_browse(
+        &self,
+        label: &'static str,
+        input: &Entity<InputState>,
+    ) -> impl IntoElement {
+        let input_for_btn = input.clone();
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child(label))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(input)))
+                    .child(
+                        Button::new("browse-edit-dir")
+                            .ghost()
+                            .label("浏览…")
+                            .on_click(move |_ev, window, cx| {
+                                pick_dir_into(&input_for_btn, window, cx);
+                            })
+                    )
+            )
+    }
+
+    /// 渲染目标程序字段（三种状态：未扫描 / 单exe锁定 / 多exe下拉）。
+    fn render_entry_field(
+        &self,
+        tool: Option<&TrackedTool>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let empty_vec = Vec::new();
+        let exes = tool.map(|t| &t.exes).unwrap_or(&empty_vec);
+
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child("目标程序"))
+            .when(exes.len() > 1, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.info)
+                        .child(format!("目录里有 {} 个可执行文件，请选择一个", exes.len()))
+                )
+            })
+            .child(
+                if exes.is_empty() {
+                    // 状态3：未扫描提示
+                    div()
+                        .p_3()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::empty().path("icons/file.svg").text_color(theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child("先选好安装目录，再扫描可执行文件")
+                                )
+                        )
+                        .into_any_element()
+                } else if exes.len() == 1 {
+                    // 状态1：单exe锁定态
+                    let exe = &exes[0];
+                    div()
+                        .p_3()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::empty().path("icons/file.svg"))
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(exe.name.clone())
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{} · {}",
+                                                    exe.size.as_deref().unwrap_or("—"),
+                                                    exe.sub_path
+                                                ))
+                                        )
+                                )
+                        )
+                        .into_any_element()
+                } else {
+                    // 状态2：多exe下拉选择器
+                    self.render_exe_dropdown(tool.unwrap(), cx).into_any_element()
+                }
+            )
+    }
+
+    /// 渲染多exe下拉选择器。
+    fn render_exe_dropdown(
+        &self,
+        tool: &TrackedTool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = tool.exes.iter()
+            .find(|e| Some(&e.name) == tool.entry.as_ref())
+            .or_else(|| tool.exes.first());
+
+        div()
+            .relative()
+            .child(
+                // 触发器
+                Button::new("exe-dropdown-trigger")
+                    .ghost()
+                    .w_full()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.edit_exe_expanded = !this.edit_exe_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Icon::empty().path("icons/file.svg"))
+                                    .when_some(selected, |this, exe| {
+                                        this.child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(exe.name.clone())
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!("{} · {}",
+                                                            exe.size.as_deref().unwrap_or("—"),
+                                                            exe.sub_path
+                                                        ))
+                                                )
+                                        )
+                                    })
+                            )
+                            .child(
+                                Icon::empty()
+                                    .path("icons/chevron-down.svg")
+                                    .when(self.edit_exe_expanded, |ic| {
+                                        ic.text_color(theme.primary)
+                                    })
+                            )
+                    )
+            )
+            .when(self.edit_exe_expanded, |container| {
+                container.child(
+                    // 下拉菜单
+                    div()
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .right_0()
+                        .mt_1()
+                        .bg(theme.background)
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .child(
+                            v_flex()
+                                .children(
+                                    tool.exes.iter().enumerate().map(|(i, exe)| {
+                                        let is_selected = Some(&exe.name) == tool.entry.as_ref();
+                                        let exe_name = exe.name.clone();
+                                        let exe_sub = exe.sub_path.clone();
+                                        let exe_size = exe.size.clone();
+                                        Button::new(("exe-item", i))
+                                            .ghost()
+                                            .w_full()
+                                            .when(i > 0, |b| b.border_t_1().border_color(theme.border))
+                                            .when(is_selected, |b| b.primary())
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                if let Some(_idx) = this.edit_tool_idx {
+                                                    // TODO(gui-rewrite): 写回 tool.entry
+                                                    log::info!("选中exe: {}", exe_name);
+                                                }
+                                                this.edit_exe_expanded = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.))
+                                                            .when(is_selected, |this| {
+                                                                this.child(
+                                                                    Icon::empty()
+                                                                        .path("icons/check.svg")
+                                                                        .size(px(14.))
+                                                                        .text_color(theme.primary)
+                                                                )
+                                                            })
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_family(theme.mono_font_family.clone())
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child(exe.name.clone())
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.muted_foreground)
+                                                                    .child(exe_sub)
+                                                            )
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(exe_size.unwrap_or_else(|| "—".to_string()))
+                                                    )
+                                            )
+                                    })
+                                )
+                        )
+                )
+            })
+    }
+
+    /// 渲染探测结果回显。
+    fn render_probe_box(
+        &self,
+        tool: Option<&TrackedTool>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let probe = tool.and_then(|t| t.probe.as_ref());
+
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child("本地版本"))
+            .child(
+                div()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        if let Some(p) = probe {
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(p.version.clone())
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(8.))
+                                                        .py(px(3.))
+                                                        .text_size(px(10.5))
+                                                        .rounded_full()
+                                                        .bg(match p.method {
+                                                            crate::core::models::ProbeMethod::PE => gpui::rgb(0xe0f2fe),
+                                                            crate::core::models::ProbeMethod::Exec => gpui::rgb(0xfef3c7),
+                                                        })
+                                                        .child(match p.method {
+                                                            crate::core::models::ProbeMethod::PE => "PE 资源",
+                                                            crate::core::models::ProbeMethod::Exec => "执行 --version",
+                                                        })
+                                                )
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("探测于 {}", p.timestamp))
+                                        )
+                                )
+                                .child(
+                                    Button::new("reprobe")
+                                        .ghost()
+                                        .label("重新探测")
+                                        .on_click(cx.listener(|_this, _ev, _window, _cx| {
+                                            // TODO(gui-rewrite): 重新探测逻辑
+                                            log::info!("重新探测本地版本");
+                                        }))
+                                )
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child("尚未探测本地版本")
+                                )
+                                .child(
+                                    Button::new("probe")
+                                        .ghost()
+                                        .label("探测")
+                                        .on_click(cx.listener(|_this, _ev, _window, _cx| {
+                                            // TODO(gui-rewrite): 探测逻辑
+                                            log::info!("探测本地版本");
+                                        }))
+                                )
+                                .into_any_element()
+                        }
+                    )
+            )
+    }
+
+    /// 渲染更新源段控。
+    fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child("更新源"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .p_1()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .child(
+                        Button::new("src-github")
+                            .label("GitHub")
+                            .primary()
+                            .rounded(px(6.))
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("GitLab / Gitee / Website / Manual (即将)")
+                    )
+            )
+    }
+
+    /// 渲染仓库URL字段（带实时解析预览）。
+    fn render_repo_url_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let url = self.edit_repo_input.read(cx).value();
+
+        // 简单解析逻辑（实际应该调用 source::parse_source_url）
+        let parse_result = if url.trim().is_empty() {
+            None
+        } else if url.contains("github.com") {
+            Some(("GitHub", "owner", "repo"))
+        } else {
+            Some(("Unknown", "", ""))
+        };
+
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child("仓库 URL"))
+            .child(Input::new(&self.edit_repo_input))
+            .when_some(parse_result, |this, (kind, owner, repo)| {
+                this.child(
+                    div()
+                        .mt_1()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .bg(if owner.is_empty() {
+                            gpui::rgb(0xfee2e2)
+                        } else {
+                            gpui::rgb(0xdcfce7)
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .text_xs()
+                                .child(
+                                    Icon::empty()
+                                        .path(if owner.is_empty() { "icons/alert-circle.svg" } else { "icons/check.svg" })
+                                        .size(px(14.))
+                                )
+                                .child(
+                                    if owner.is_empty() {
+                                        "无法解析，请检查URL格式".to_string()
+                                    } else {
+                                        format!("{} → {} / {}", kind, owner, repo)
+                                    }
+                                )
+                        )
+                )
+            })
+    }
+
+    /// 渲染资源匹配高级折叠区。
+    fn render_asset_matching(
+        &self,
+        _tool: Option<&TrackedTool>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+
+        v_flex()
+            .gap_2()
+            .child(
+                // 折叠区头部
+                Button::new("toggle-asset-matching")
+                    .ghost()
+                    .w_full()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.edit_adv_expanded = !this.edit_adv_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("高级：资源匹配规则")
+                            )
+                            .child(
+                                Icon::empty()
+                                    .path("icons/chevron-down.svg")
+                                    .when(self.edit_adv_expanded, |ic| {
+                                        ic.text_color(theme.primary)
+                                    })
+                            )
+                    )
+            )
+            .when(self.edit_adv_expanded, |this| {
+                this.child(
+                    v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_sm().child("匹配规则"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("留空自动按平台匹配，或填写子串/正则覆盖")
+                                )
+                                .child(Input::new(&self.edit_pattern_input))
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_sm().child("当前平台"))
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .child(
+                                            if let Some(p) = &self.config.platform {
+                                                format!("{} / {} / v{}",
+                                                    p.os,
+                                                    p.arch,
+                                                    p.amd64_level.unwrap_or(1)
+                                                )
+                                            } else {
+                                                "未探测".to_string()
+                                            }
+                                        )
+                                )
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(theme.radius)
+                                .bg(gpui::rgb(0xe0f2fe))
+                                .text_xs()
+                                .child("匹配预览：自动匹配（TODO）")
+                        )
+                )
+            })
+    }
+
+    /// 保存编辑表单。
+    fn save_edit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.edit_name_input.read(cx).value().trim().to_string();
+        let dir = self.edit_dir_input.read(cx).value().trim().to_string();
+        let repo_url = self.edit_repo_input.read(cx).value().trim().to_string();
+
+        if name.is_empty() || dir.is_empty() {
+            log::info!("表单验证失败：名称或目录为空");
+            window.push_notification(
+                Notification::error("请填写名称和安装目录"),
+                cx,
+            );
+            return;
+        }
+
+        // 构建更新源
+        let source = if !repo_url.is_empty() {
+            match crate::core::source::parse_source_url(&repo_url) {
+                Some(s) => s,
+                None => {
+                    log::warn!("解析仓库 URL 失败");
+                    window.push_notification(
+                        Notification::error("无效的仓库 URL"),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        } else {
+            log::info!("仓库 URL 为空，无法保存");
+            window.push_notification(
+                Notification::error("请填写仓库 URL"),
+                cx,
+            );
+            return;
+        };
+
+        let tool = crate::core::models::TrackedTool {
+            name: name.clone(),
+            install_dir: std::path::PathBuf::from(dir.clone()),
+            source,
+            asset_pattern: None,
+            current_tag: None,
+            current_version: None,
+            last_checked: None,
+            exes: Vec::new(),
+            entry: None,
+            probe: None,
+        };
+
+        // 添加新工具或更新现有工具
+        if let Some(idx) = self.edit_tool_idx {
+            // 编辑现有工具
+            if let Some(existing) = self.config.tools.get_mut(idx) {
+                *existing = tool.clone();
+                log::info!("更新工具：{}", tool.name);
+
+                // 同步更新表格
+                self.table.update(cx, |t, _cx| {
+                    if let Some(row) = t.delegate_mut().rows.get_mut(idx) {
+                        row.tool = tool.clone();
+                    }
+                });
+            }
+        } else {
+            // 添加新工具
+            self.config.tools.push(tool.clone());
+            log::info!("添加工具：{}", tool.name);
+
+            // 添加到表格
+            let weak = self.table.downgrade();
+            self.table.update(cx, |t, cx| {
+                let row_idx = t.delegate().rows.len();
+                t.delegate_mut().rows.push(ToolRow::new(tool.clone()));
+
+                // 为新行创建卡片
+                let (src, tag, name) = (
+                    tool.source.clone(),
+                    tool.current_tag.clone(),
+                    tool.name.clone(),
+                );
+                let card = cx.new(|_| ToolCard::new(weak.clone(), row_idx, src, tag, name));
+                t.delegate_mut().cards.push(card);
+            });
+        }
+
+        // 保存配置到文件
+        if let Err(e) = crate::core::config::save(&self.config, &self.config_path) {
+            log::error!("保存配置失败：{}", e);
+            window.push_notification(
+                Notification::error(format!("保存失败: {}", e)),
+                cx,
+            );
+            return;
+        }
+
+        self.close_edit_modal(cx);
+
+        // Toast 提示
+        window.push_notification(
+            Notification::success(format!("已保存：{}", name)),
+            cx,
+        );
+    }
     fn count_updates_available(&self, cx: &App) -> usize {
         self.table.read(cx).delegate().rows.iter()
             .filter(|r| matches!(r.status, ToolStatus::UpdateAvailable))
             .count()
+    }
+
+    /// 打开编辑表单（居中模态）。
+    fn open_edit_modal(&mut self, tool_idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_tool_idx = tool_idx;
+        self.show_edit_modal = true;
+
+        // 如果是编辑现有工具，预填表单
+        if let Some(idx) = tool_idx {
+            if let Some(tool) = self.config.tools.get(idx) {
+                self.edit_name_input.update(cx, |s, cx| {
+                    s.set_value(tool.name.clone(), window, cx)
+                });
+                self.edit_dir_input.update(cx, |s, cx| {
+                    s.set_value(tool.install_dir.to_string_lossy().to_string(), window, cx)
+                });
+                // TODO(gui-rewrite): 预填源类型和仓库URL
+            }
+        } else {
+            // 添加新工具，清空表单
+            self.edit_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_dir_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_repo_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_pattern_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+
+        cx.notify();
+    }
+
+    /// 关闭编辑表单。
+    fn close_edit_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_edit_modal = false;
+        self.edit_tool_idx = None;
+        self.edit_exe_expanded = false;
+        self.edit_adv_expanded = false;
+        cx.notify();
     }
 
     /// 左侧图标导航栏（窄竖栏：Logo 块 + 图标在上、文字在下的居中条目 + 滑动高亮）。
@@ -596,7 +1478,7 @@ impl AppView {
             .left_0()
             .right_0()
             .h(px(NAV_ITEM_H))
-            .rounded(px(12.))
+            .rounded(theme.radius_lg)
             .bg(accent)
             .with_animation(
                 ("nav-pill", self.nav_anim_seq),
@@ -606,7 +1488,7 @@ impl AppView {
 
         v_flex()
             .h_full()
-            .w(px(96.))
+            .w(px(88.))
             .flex_shrink_0()
             .items_center()
             .gap_2()
@@ -617,7 +1499,7 @@ impl AppView {
             // Logo 块：深色圆角方块 + 反色图标。
             .child(
                 div()
-                    .size(px(52.))
+                    .size(px(48.))
                     .mb_2()
                     .rounded(px(14.))
                     .bg(logo_bg)
@@ -631,7 +1513,7 @@ impl AppView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(72.))
+                    .w(px(64.))
                     .gap(px(NAV_GAP))
                     .child(pill)
                     .child(self.nav_item(Page::Tools, "icons/home.svg", "工具", update_count, cx))
@@ -667,7 +1549,7 @@ impl AppView {
             .items_center()
             .justify_center()
             .gap_1()
-            .rounded(px(12.))
+            .rounded(theme.radius_lg)
             .cursor_pointer()
             .text_color(fg)
             .when(active, |this| this.font_weight(FontWeight::MEDIUM))
@@ -678,7 +1560,7 @@ impl AppView {
                     .count(badge_count)
                     .child(Icon::empty().path(icon_path).size(px(24.)).text_color(fg)),
             )
-            .child(div().text_sm().child(label))
+            .child(div().text_size(px(12.)).child(label))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.switch_page(page, cx);
             }))
@@ -694,23 +1576,47 @@ impl AppView {
                     .p_2()
                     .items_center()
                     .child(
-                        Button::new("toggle-add-tool")
-                            .primary()
-                            .label(if self.show_add_tool { "收起" } else { "添加工具" })
-                            .when(!self.show_add_tool, |b| {
-                                b.icon(Icon::empty().path("icons/plus.svg"))
-                            })
+                        Button::new("add-tool-modal")
+                            .label("添加工具")
+                            .icon(Icon::empty().path("icons/plus.svg"))
+                            .primary()  // variant 应该在最后
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.open_edit_modal(None, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-add-tool-inline")
+                            .ghost()
+                            .label(if self.show_add_tool { "收起内联表单" } else { "内联表单" })
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .on_click(cx.listener(|this, _ev, window, cx| this.toggle_add_tool(window, cx))),
                     )
                     .child(
                         Button::new("check-all")
+                            .ghost()
                             .icon(Icon::empty().path("icons/refresh.svg"))
                             .label("全部检查")
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .on_click(cx.listener(|this, _ev, window, cx| this.check_all(window, cx))),
                     )
                     .child(
                         Button::new("update-all")
+                            .ghost()
                             .label("更新全部")
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .on_click(cx.listener(|this, _ev, window, cx| this.update_all(window, cx))),
                     )
                     // 右侧：明暗主题切换（图标随当前模式：暗→太阳，亮→月亮）。
@@ -723,6 +1629,10 @@ impl AppView {
                             } else {
                                 "icons/moon.svg"
                             }))
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .on_click(cx.listener(|this, _ev, window, cx| this.toggle_theme(window, cx))),
                     ),
             )
@@ -730,7 +1640,12 @@ impl AppView {
             .when(self.show_add_tool, |this| {
                 this.child(collapsible(self.add_tool_seq, 320., self.render_add_tool_form(cx)))
             })
-            .child(div().flex_1().child(Table::new(&self.table)))
+            .child(div().flex_1().child(
+                Table::new(&self.table)
+                    // TODO(gui-rewrite): Phase 5 - 表格调参
+                    // gpui-component 0.5.1 的 Table 没有 with_size/bordered 方法
+                    // 行高由 delegate 的 Size 控制，边框由主题控制
+            ))
     }
 
     /// 「添加工具」内联表单：本地路径(锚点) + 更新地址(粘 URL→解析回填) + 可编辑源字段。
@@ -1107,6 +2022,9 @@ impl Render for AppView {
         div()
             .size_full()
             .child(content)
+            .when(self.show_edit_modal, |root| {
+                root.child(self.render_edit_modal(window, cx))
+            })
             .children(Root::render_notification_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
     }

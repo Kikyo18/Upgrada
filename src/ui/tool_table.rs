@@ -182,6 +182,10 @@ impl TableDelegate for ToolTableDelegate {
             1 => Tag::secondary()
                 .small()
                 .rounded_full()
+                .bg(gpui::transparent_black())
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_size(px(11.))
                 .child(row.tool.source.kind_label())
                 .into_any_element(),
             2 => div()
@@ -238,7 +242,8 @@ impl TableDelegate for ToolTableDelegate {
                         this.child(
                             Popover::new(("popover", row_ix))
                                 .trigger(Button::new(("kebab", row_ix)).label("⋯"))
-                                .content(move |_state, _window, _cx| card.clone()),
+                                .content(move |_state, _window, _cx| card.clone())
+                                .shadow_lg(),  // Phase 6: 卡片阴影
                         )
                     })
                     .into_any_element()

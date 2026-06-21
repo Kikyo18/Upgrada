@@ -166,6 +166,7 @@ impl ToolCard {
         let secondary = theme.secondary;
         let muted = theme.muted_foreground;
         let info = theme.info;
+        let row_border = theme.table_row_border;
         let mode_check = self.mode_check;
 
         // 标题行：名称 + 源 chip + 版本态（当前 →? 目标）。
@@ -182,6 +183,10 @@ impl ToolCard {
                 Tag::secondary()
                     .small()
                     .rounded_full()
+                    .bg(gpui::transparent_black())
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(px(11.))
                     .child(self.source.kind_label()),
             )
             .child(div().flex_1())
@@ -218,6 +223,10 @@ impl ToolCard {
                         Button::new("mode-install")
                             .label("下载并安装")
                             .icon(Icon::empty().path("icons/down.svg"))
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .map(|b| if !mode_check { b.primary() } else { b.ghost() })
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.mode_check = false;
@@ -228,6 +237,10 @@ impl ToolCard {
                         Button::new("mode-check")
                             .label("仅检查")
                             .icon(Icon::empty().path("icons/refresh.svg"))
+                            .px(px(13.))
+                            .py(px(7.))
+                            .text_size(px(13.))
+                            .rounded(px(8.))
                             .map(|b| if mode_check { b.primary() } else { b.ghost() })
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.mode_check = true;
@@ -286,6 +299,9 @@ impl ToolCard {
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .border_t_1()
+                    .border_color(row_border)
+                    .pt_2()
                     .child(
                         h_flex()
                             .items_center()
@@ -349,6 +365,10 @@ impl ToolCard {
             .w_full()
             .label(go_label)
             .icon(Icon::empty().path(go_icon))
+            .px(px(13.))
+            .py(px(7.))
+            .text_size(px(13.))
+            .rounded(px(8.))
             .on_click(cx.listener(|this, _ev, window, cx| {
                 let mode = if this.mode_check {
                     Mode::Check
@@ -524,6 +544,8 @@ impl ToolCard {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let row_border = theme.table_row_border;
+        let success = theme.success;
 
         let tag = r.tag_name.clone();
         let is_current = self.current_tag.as_deref() == Some(tag.as_str());
@@ -593,6 +615,19 @@ impl ToolCard {
             .items_center()
             .gap_2()
             .py_1()
+            .border_b_1()
+            .border_color(row_border)
+            .when(is_current, |this| {
+                // 当前版本行：success 6% alpha 背景（color-mix 近似）
+                // Hsla 转低透明度版本
+                let bg = gpui::Hsla {
+                    h: success.h,
+                    s: success.s,
+                    l: success.l,
+                    a: 0.06,
+                };
+                this.bg(bg)
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -653,7 +688,7 @@ impl ToolCard {
                         .filter(|t| shown.iter().any(|r| &r.tag_name == t))
                         .or_else(|| shown.first().map(|r| r.tag_name.clone()));
 
-                    // 版本 chip。
+                    // 版本 chip（药丸样式：rounded_full）。
                     let mut chips = h_flex().gap_1().flex_wrap();
                     for (ix, r) in shown.iter().enumerate() {
                         let tag = r.tag_name.clone();
@@ -663,6 +698,7 @@ impl ToolCard {
                             Button::new(("nchip", ix))
                                 .label(tag)
                                 .xsmall()
+                                .rounded_full()
                                 .map(|b| if active { b.primary() } else { b.ghost() })
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.notes_tag = Some(tag_click.clone());
