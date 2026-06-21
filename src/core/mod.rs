@@ -2,6 +2,7 @@ pub mod config;
 pub mod downloader;
 pub mod extractor;
 pub mod github;
+pub mod local_version;
 pub mod models;
 pub mod platform;
 pub mod source;
