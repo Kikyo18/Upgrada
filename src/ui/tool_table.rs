@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -102,6 +102,54 @@ pub struct ToolTableDelegate {
     pub(crate) dragging_col: Option<(usize, f32, f32)>,
     /// 当前 hover 的列索引（用于 grip pill 平滑高亮动效，Q1=B）。None=无。
     pub(crate) hovered_col: Option<usize>,
+    /// grip pill 逐帧动画状态（每列一份）。**手动驱动**，不依赖 `with_animation`
+    /// —— 把动画进度从「元素挂载生命周期」解耦：切页重挂载表格元素树时，进度仍在
+    /// delegate 里不丢，渲染时按 `Instant` 直接算出当前进度，故不会闪（见 `grip_progress`）。
+    /// 同时支持移入/移出双向 Q 弹动画（改 target + 记 start 即可）。
+    pub(crate) grip_anim: Vec<GripAnim>,
+}
+
+/// 单列 grip pill 的逐帧动画状态。
+///
+/// `progress` 是当前显示进度（0=基态灰、1=高亮蓝），`target` 是目标进度（1=hover/drag、
+/// 0=空闲）。每帧把 `progress` 朝 `target` 推进：`start` 是本段过渡的起始时刻，按 Q 弹
+/// 缓动 `custom_ease` 算出当前 progress。已到位（progress==target 且超过 duration）后
+/// 不再请求帧，零空闲开销。
+#[derive(Clone, Copy)]
+pub(crate) struct GripAnim {
+    pub progress: f32,
+    pub target: f32,
+    pub start: Instant,
+}
+
+impl GripAnim {
+    const DURATION: Duration = Duration::from_millis(180);
+
+    /// 空闲初值：进度 0、目标 0、start 为此刻（无过渡在跑）。
+    fn idle() -> Self {
+        Self {
+            progress: 0.,
+            target: 0.,
+            start: Instant::now(),
+        }
+    }
+
+    /// 是否还需要继续推进（progress 没追上 target）。
+    fn active(&self) -> bool {
+        (self.progress - self.target).abs() > 0.001
+    }
+
+    /// 按当前时间推进一帧，返回新的 progress。已到 duration 则钉在 target。
+    fn step(&self) -> f32 {
+        if !self.active() {
+            return self.target;
+        }
+        let elapsed = self.start.elapsed();
+        let t = (elapsed.as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
+        let eased = custom_ease(t);
+        // 从「上一帧 progress」过渡到 target —— 重新挂载时 progress 可能已在中间值。
+        self.progress + (self.target - self.progress) * eased
+    }
 }
 
 /// 自定义右键菜单的打开态：哪一行、菜单左上角的窗口坐标（光标处，已做边界收敛）。
@@ -133,6 +181,7 @@ impl ToolTableDelegate {
             col_w: style::table::COL_W.to_vec(),
             dragging_col: None,
             hovered_col: None,
+            grip_anim: vec![GripAnim::idle(); 6],
         }
     }
 
@@ -177,9 +226,65 @@ impl ToolTableDelegate {
         true
     }
 
-    /// 列宽拖拽：结束。清空拖拽态。返回先前是否在拖拽（用于决定 notify）。
+    /// 列宽拖拽：结束。清空拖拽态，并按当前 hover 状态重定 grip 动画目标
+    /// （拖拽时 grip 恒亮；松手后若鼠标仍在该列 grip 上则保持高亮，否则回落）。
+    /// 返回先前是否在拖拽（用于决定 notify）。
     pub fn end_col_drag(&mut self) -> bool {
-        self.dragging_col.take().is_some()
+        let was = self.dragging_col.take().is_some();
+        if was {
+            self.reconcile_grip_targets();
+        }
+        was
+    }
+
+    /// 按 `hovered_col` 重定所有列的 grip 目标：hover 着的列 → 1，其余 → 0。
+    /// 用于拖拽结束、切页等需要把 grip 状态与 hover 对齐的时刻。
+    fn reconcile_grip_targets(&mut self) {
+        let hovered = self.hovered_col;
+        for (i, g) in self.grip_anim.iter_mut().enumerate() {
+            let target = if hovered == Some(i) { 1.0 } else { 0.0 };
+            if g.target != target {
+                g.target = target;
+                g.start = Instant::now();
+            }
+        }
+    }
+
+    /// 离开工具页时调用：把 grip 动画与 hover 态彻底归零，避免切回来时握把
+    /// 「冻结残留」在高亮态（切走时若恰好 hover 着，target/progress 会停在 1，
+    /// 切回来鼠标已不在 grip 上却仍亮着）。
+    pub fn reset_grip(&mut self) {
+        self.hovered_col = None;
+        for g in self.grip_anim.iter_mut() {
+            g.progress = 0.;
+            g.target = 0.;
+            g.start = Instant::now();
+        }
+    }
+
+    /// 设定某列 grip 的目标进度，并以此刻为过渡起点（双向 Q 弹动画的入口）。
+    /// hover 进入/拖拽开始 → target=1；移出/拖拽结束 → target=0。
+    fn set_grip_target(&mut self, col: usize, target: f32) {
+        if let Some(g) = self.grip_anim.get_mut(col) {
+            if g.target != target {
+                g.target = target;
+                g.start = Instant::now();
+            }
+        }
+    }
+
+    /// 推进所有列的 grip 动画一帧，返回是否仍有动画在跑（用于决定是否继续 request frame）。
+    /// 在 `render_table` 末尾调用：先把每列 progress 更新到位，再据「是否还有 active」
+    /// 决定要不要请求下一帧。
+    fn step_grip_anim(&mut self) -> bool {
+        let mut any_active = false;
+        for g in self.grip_anim.iter_mut() {
+            g.progress = g.step();
+            if g.active() {
+                any_active = true;
+            }
+        }
+        any_active
     }
 
     /// 用表格行的最新工具模型刷新对应的 ⋯ 卡快照。
@@ -403,6 +508,15 @@ impl ToolTableDelegate {
         let info = theme.info;
         let headers = ["工具", "来源", "版本", "状态", "上次检查", "操作"];
         let last_col = headers.len() - 1;
+
+        // 先推进 grip 动画一帧（本帧渲染用推进后的 progress）。若有列仍在过渡，
+        // 请求下一帧让动画继续 —— 这是从「元素挂载」解耦到「delegate 状态」的关键：
+        // 切页重挂载时 progress 不丢、已落定则不请求帧（零空闲开销）。
+        let grip_active = self.step_grip_anim();
+        if grip_active {
+            window.request_animation_frame();
+        }
+
         let mut header = h_flex()
             .flex_shrink_0()
             .bg(head_bg)
@@ -412,10 +526,17 @@ impl ToolTableDelegate {
             .text_size(px(12.));
         for (i, label) in headers.iter().enumerate() {
             // my.html `thead th .col-resize`：列右缘「居中短握把」。基态 3×16 border 色矮圆角条；
-            // lit（hover 该列 / 拖拽该列）时平滑过渡到 ~20px + info 蓝 + 发光环（grip_pill 内
-            // with_animation 补间，Q1=B）。最后一列「操作」无握把。
-            let lit =
-                self.hovered_col == Some(i) || self.dragging_col.map(|(c, ..)| c) == Some(i);
+            // hover/拖拽该列时平滑过渡到 60% 高 + info 蓝 + 发光环（逐帧 Q 弹动画，见 grip_pill）。
+            // 最后一列「操作」无握把。
+            //
+            // 渲染态来自 `grip_anim[i].progress`（0~1），而非 `with_animation` —— 这样切页重挂载
+            // 表格元素树时进度不丢、不闪，且移入/移出双向都有动画。
+            let progress = self
+                .grip_anim
+                .get(i)
+                .map(|g| g.progress)
+                .unwrap_or(0.)
+                .clamp(0., 1.);
             let cur_w = self.col_w[i];
             let cell = div()
                 .relative()
@@ -427,7 +548,7 @@ impl ToolTableDelegate {
                 .when(i != last_col, |c| {
                     c.child(
                         // 握把热区：列右缘 9px 宽贯穿全高，光标 col-resize。mouse_down 起拖、
-                        // on_hover 翻 hovered_col 驱动 pill 动效；move/up 在根层接。
+                        // on_hover 翻 hovered_col 并设 grip 动画目标（双向 Q 弹）；move/up 在根层接。
                         div()
                             .id(("col-grip", i))
                             .absolute()
@@ -443,21 +564,29 @@ impl ToolTableDelegate {
                                 MouseButton::Left,
                                 cx.listener(move |t, ev: &MouseDownEvent, _w, cx| {
                                     let start_x = f32::from(ev.position.x);
-                                    t.delegate_mut().begin_col_drag(i, start_x);
+                                    let d = t.delegate_mut();
+                                    d.begin_col_drag(i, start_x);
+                                    d.set_grip_target(i, 1.0);
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )
                             .on_hover(cx.listener(move |t, hovered: &bool, _w, cx| {
                                 let d = t.delegate_mut();
+                                // 拖拽中不响应 hover 移出（grip 该一直亮到拖拽结束）。
+                                let dragging = d.dragging_col.map(|(c, ..)| c) == Some(i);
                                 if *hovered {
                                     d.hovered_col = Some(i);
+                                    d.set_grip_target(i, 1.0);
                                 } else if d.hovered_col == Some(i) {
                                     d.hovered_col = None;
+                                    if !dragging {
+                                        d.set_grip_target(i, 0.0);
+                                    }
                                 }
                                 cx.notify();
                             }))
-                            .child(grip_pill(i, lit, border, info)),
+                            .child(grip_pill(progress, border, info)),
                     )
                 });
             header = header.child(cell);
@@ -599,15 +728,26 @@ impl ToolTableDelegate {
         let row = &self.rows[row_ix];
         match col_ix {
             0 => div().child(row.tool.display_name()).into_any_element(),
-            1 => Tag::secondary()
-                .small()
-                .rounded_full()
-                .bg(gpui::transparent_black())
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_size(px(11.))
-                .child(row.tool.source.kind_label())
-                .into_any_element(),
+            1 => {
+                // "来源"列 chip：my.html `.src-chip` 是 inline `<span>`，宽度由内容（"GitHub"）决定、
+                // **不撑满 `<td>`**。gpui-component `Tag` 内部 `div().flex()` 无显式宽度，放进 block
+                // 单元格（`cell` 是 `div().w(col_w)`，默认 Display::Block）会被撑满成整列宽——拖列宽
+                // 时圆角胶囊跟着变大变小。修法：用 `h_flex` 把 chip 作 flex item 包起来（flex item
+                // 默认 grow=0 → 宽度=内容宽），胶囊紧贴文字、不再随列宽变化。
+                h_flex()
+                    .items_center()
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .rounded_full()
+                            .bg(gpui::transparent_black())
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(11.))
+                            .child(row.tool.source.kind_label()),
+                    )
+                    .into_any_element()
+            }
             2 => {
                 // "版本"列：合并当前与最新，分两行显示（参考 design/my.html:690-697 的 .vcol 结构）
                 // 当前版本优先 release tag，缺失时回退本地探测版本（D-001）。
@@ -1117,43 +1257,102 @@ fn ctx_item(
         .into_any_element()
 }
 
-/// grip pill：基态 `3×16` border 色矮圆角条；`lit`（hover 该列 / 拖拽该列）时用
-/// `with_animation` 在 ~0.18s 内平滑过渡到 `~20px` 高 + `info` 蓝 + 发光环（spread 3px、
-/// `info@16%`），对齐 my.html `.col-resize::after` 的 hover / `.col-dragging`（Q1=B 补间）。
-/// 移开（`lit=false`）渲染基态——gpui 无 CSS hover transition，反向为瞬时回落（R2 允许降级）。
-fn grip_pill(i: usize, lit: bool, border: Hsla, info: Hsla) -> AnyElement {
-    let base = div().w(px(3.)).rounded_full();
-    if !lit {
-        return base.h(px(16.)).bg(border).into_any_element();
+/// grip pill：按当前动画进度 `progress`（0~1）渲染握把 + 光圈，对齐 my.html
+/// `.col-resize::after` 的 `height:60%` + info 蓝 + 发光环（spread 3px、`info@16%`）。
+/// 表头高度 = `HEAD_PY*2 + 行高` ≈ 30px → 60% ≈ 18px。
+///
+/// **进度来源**：`progress` 由 `ToolTableDelegate::grip_anim[i].progress` 逐帧驱动
+/// （见 `step_grip_anim` + `render_table` 里的 `request_animation_frame`），**不**用
+/// `with_animation`。这样把动画进度从「元素挂载生命周期」解耦：切页重挂载表格元素树时
+/// progress 不丢（已落定则渲染基态、不闪），移入/移出双向都按 Q 弹缓动平滑过渡。
+///
+/// **颜色插值**：灰→蓝走 RGB 空间（`lerp_rgb`），避免 HSLA 色相环绕行产生「灰→绿→蓝」。
+///
+/// **光圈**：gpui `BoxShadow` 的 `spread_radius` 不可靠，改用绝对定位叠加层
+/// （尺寸 +6px、`info@16%`），对齐 my.html `box-shadow: 0 0 0 3px color-mix(info 16%)`。
+fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
+    // 表头高度 ≈ HEAD_PY*2 + 文字行高(12px) = 9*2 + 12 = 30px；60% ≈ 18px。
+    const LIT_HEIGHT: f32 = 18.;
+    const GLOW_SPREAD: f32 = 6.; // my.html: spread 3px × 2 边 = 总宽 +6px
+    let p = progress.clamp(0., 1.);
+
+    // 进度≈0：纯静态基态（3×16 灰圆角条），不建光圈层，省一个子元素。
+    if p < 0.001 {
+        return div()
+            .w(px(3.))
+            .h(px(16.))
+            .rounded_full()
+            .bg(border)
+            .into_any_element();
     }
-    base.h(px(16.))
-        .bg(border)
-        .with_animation(
-            ("grip-in", i),
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            move |this, delta| {
-                let h = 16. + (20. - 16.) * delta;
-                this.h(px(h))
-                    .bg(lerp_hsla(border, info, delta))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: info.opacity(0.16 * delta),
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(3. * delta),
-                    }])
-            },
+
+    // 握把主体高度 + 光圈高度都按 p 插值；颜色 RGB 插值；光圈透明度 16% × p。
+    let bar_h = 16. + (LIT_HEIGHT - 16.) * p;
+    let glow_h = 16. + GLOW_SPREAD + (LIT_HEIGHT - 16.) * p;
+    let bar_color = lerp_rgb(border, info, p);
+
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            // 光圈层：绝对定位、居中、尺寸略大、info @ (16% × p)
+            div()
+                .absolute()
+                .w(px(3. + GLOW_SPREAD))
+                .h(px(glow_h))
+                .rounded_full()
+                .bg(info.opacity(0.16 * p)),
+        )
+        .child(
+            // 握把主体：3px 宽，高度 16→18，颜色 灰→蓝（RGB 插值）
+            div().w(px(3.)).h(px(bar_h)).rounded_full().bg(bar_color),
         )
         .into_any_element()
 }
 
-/// Hsla 按分量线性插值（用于 grip 高亮的 border→info 颜色补间）。
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    Hsla {
-        h: a.h + (b.h - a.h) * t,
-        s: a.s + (b.s - a.s) * t,
-        l: a.l + (b.l - a.l) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
+/// 自定义缓动函数：对齐 my.html 的 `cubic-bezier(.22, .61, .36, 1)`。
+///
+/// 这是一个**轻微弹性**的缓动曲线（ease-out 带轻微回弹感），比标准 ease-out 更 Q 弹。
+/// 控制点：P1(.22, .61) P2(.36, 1.0)，结尾加速产生"弹性"感。
+///
+/// 简化近似：用分段三次函数模拟 cubic-bezier（精确实现需要牛顿迭代求解 t）。
+fn custom_ease(t: f32) -> f32 {
+    // cubic-bezier(.22, .61, .36, 1) 的近似实现
+    // 分析：P1(.22, .61) 表示 22% 时间点达到 61% 进度（前期快速）
+    //       P2(.36, 1.0) 表示 36% 时间点已达到 100% 进度（提前到达并保持）
+    // 这种曲线产生"弹性"效果：快速到达目标后略有停顿/缓冲
+    let t = t.clamp(0.0, 1.0);
+
+    // 使用三次贝塞尔曲线的解析近似
+    // B(t) = (1-t)³P₀ + 3(1-t)²tP₁ + 3(1-t)t²P₂ + t³P₃
+    // 其中 P₀=(0,0), P₁=(.22,.61), P₂=(.36,1), P₃=(1,1)
+    // P₀ 贡献 0、P₃ 贡献 t³，故只算 P₁、P₂、P₃ 三项。
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let one_minus_t = 1.0 - t;
+    let one_minus_t2 = one_minus_t * one_minus_t;
+
+    // 计算 y 值（进度）：3(1-t)²t·0.61 + 3(1-t)t²·1.0 + t³·1.0
+    3.0 * one_minus_t2 * t * 0.61 + 3.0 * one_minus_t * t2 + t3
+}
+
+/// RGB 空间线性插值（修复 HSLA 插值的「灰→绿→蓝」色相环绕行问题）。
+///
+/// **为什么不用 HSLA**：灰色（低饱和度）到彩色（高饱和度）的 HSLA 插值会在色相环上
+/// 走捷径，导致中间状态经过非预期的颜色（如灰→绿→蓝）。RGB 插值保证单调过渡。
+fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    // 先转为 Rgba（gpui 内部是 HSLA，需手动转 RGB）
+    let rgba_a = a.to_rgb();
+    let rgba_b = b.to_rgb();
+    // RGB 各分量线性插值
+    let r = rgba_a.r + (rgba_b.r - rgba_a.r) * t;
+    let g = rgba_a.g + (rgba_b.g - rgba_a.g) * t;
+    let b_val = rgba_a.b + (rgba_b.b - rgba_a.b) * t;
+    let alpha = a.a + (b.a - a.a) * t;
+    // 转回 Hsla（gpui 内部表示）
+    Hsla::from(gpui::Rgba { r, g, b: b_val, a: alpha })
 }
 
 /// 状态列：下载时用进度条；其余用「彩色圆点 + 文案」。`UpdateAvailable` 的圆点带呼吸脉冲。

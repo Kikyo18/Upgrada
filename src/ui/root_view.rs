@@ -502,6 +502,10 @@ impl AppView {
         // 记下旧页作为 pill 滑动起点，并自增序号让动画重播。
         self.nav_anim_from = self.current_page;
         self.nav_anim_seq = self.nav_anim_seq.wrapping_add(1);
+        // 离开工具页时清空 grip 动画 + hover 态，避免切回来时握把冻结残留高亮。
+        if self.current_page == Page::Tools {
+            self.table.update(cx, |t, _cx| t.delegate_mut().reset_grip());
+        }
         self.current_page = page;
         cx.notify();
     }
