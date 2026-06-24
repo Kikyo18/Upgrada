@@ -97,7 +97,9 @@ pub const EXEC_FLAGS: &[&str] = &["--version", "-V", "version", "-v", "-version"
 /// 天然跳过 commit hash（无点）、时间戳（短横非点分数字）、base64（无点分数字结构）。
 /// caddy 的 `v2.11.4 h1:XKxk...`、cli-proxy 的 `Version: 7.2.20, Commit: 041a065b` 都只取版本段。
 pub fn extract_exec_version(output: &str) -> Option<String> {
-    for raw_tok in output.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'')) {
+    for raw_tok in
+        output.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\''))
+    {
         if let Some(v) = version_like(raw_tok.trim()) {
             return Some(v);
         }
@@ -121,7 +123,10 @@ fn version_like(tok: &str) -> Option<String> {
     if segs.len() < 2 {
         return None; // 排除纯整数 "2026"、无点 hash "041a065b"。
     }
-    if segs.iter().any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_digit())) {
+    if segs
+        .iter()
+        .any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()))
+    {
         return None; // 任一段非纯数字 → 不是版本（如 "041a065b" 含字母）。
     }
     Some(t.to_string())
@@ -135,7 +140,9 @@ fn looks_like_version(tok: &str) -> bool {
         return false;
     }
     let chars: Vec<char> = tok.chars().collect();
-    chars.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit())
+    chars
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit())
 }
 
 /// 输出是否带「服务/交互已启动」特征（用来在没抓到版本时早判误启动，立即杀进程）。
@@ -258,9 +265,10 @@ fn numeric_main(n: &[u16; 4]) -> Option<Vec<u64>> {
 /// 决策：从四个原始值产出最终版本（核心逻辑，跨平台可单测）。
 pub fn decide(raw: &PeRaw) -> Option<PeVersion> {
     // 数值组：PRODUCTVERSION 优先，全 0 退 FILEVERSION。
-    let numeric = raw.numeric.as_ref().and_then(|nv| {
-        numeric_main(&nv.product).or_else(|| numeric_main(&nv.file))
-    });
+    let numeric = raw
+        .numeric
+        .as_ref()
+        .and_then(|nv| numeric_main(&nv.product).or_else(|| numeric_main(&nv.file)));
 
     // 字符串组：ProductVersion 优先，空退 FileVersion。
     let string_parsed = raw
@@ -372,8 +380,12 @@ mod win {
     #[link(name = "version")]
     unsafe extern "system" {
         fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
-        fn GetFileVersionInfoW(filename: *const u16, handle: u32, len: u32, data: *mut c_void)
-            -> i32;
+        fn GetFileVersionInfoW(
+            filename: *const u16,
+            handle: u32,
+            len: u32,
+            data: *mut c_void,
+        ) -> i32;
         fn VerQueryValueW(
             block: *const c_void,
             sub_block: *const u16,
@@ -462,7 +474,9 @@ mod win {
             let mut p: *mut c_void = std::ptr::null_mut();
             let mut len: u32 = 0;
             let sub = wide("\\VarFileInfo\\Translation");
-            if VerQueryValueW(block, sub.as_ptr(), &mut p, &mut len) != 0 && !p.is_null() && len >= 4
+            if VerQueryValueW(block, sub.as_ptr(), &mut p, &mut len) != 0
+                && !p.is_null()
+                && len >= 4
             {
                 let lang = *(p as *const u16);
                 let cp = *((p as *const u16).add(1));
@@ -544,7 +558,12 @@ mod win {
     /// 返回 `Err(())`：超时强杀，或识别到启动标志提前杀掉（调用方据此判该 flag 不可用）。
     /// 安全要点：不过 shell（`Command` 直接 spawn，无注入）、cwd=install_dir、
     /// stdin 置 null（TUI 等输入立即 EOF）、超时 / 启动标志命中均整树强杀。
-    pub fn run_flag(exe: &Path, flag: &str, cwd: &Path, timeout: std::time::Duration) -> Result<String, ()> {
+    pub fn run_flag(
+        exe: &Path,
+        flag: &str,
+        cwd: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<String, ()> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::mpsc;
@@ -561,9 +580,12 @@ mod win {
 
         // 后台线程把 stdout+stderr 抽干（避免管道写满阻塞子进程），分块回报供早判。
         let (tx, rx) = mpsc::channel::<String>();
-        for pipe in [child.stdout.take().map(Pipe::Out), child.stderr.take().map(Pipe::Err)]
-            .into_iter()
-            .flatten()
+        for pipe in [
+            child.stdout.take().map(Pipe::Out),
+            child.stderr.take().map(Pipe::Err),
+        ]
+        .into_iter()
+        .flatten()
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -719,10 +741,22 @@ pub enum EntryResolution {
 fn is_excluded_exe(file_stem_lower: &str) -> bool {
     const WORDS: &[&str] = &[
         // 英文
-        "uninstall", "uninst", "unins", "setup", "install", "update", "updater",
-        "helper", "crashpad", "vc_redist", "vcredist", "redist",
+        "uninstall",
+        "uninst",
+        "unins",
+        "setup",
+        "install",
+        "update",
+        "updater",
+        "helper",
+        "crashpad",
+        "vc_redist",
+        "vcredist",
+        "redist",
         // 中文
-        "卸载", "安装", "更新",
+        "卸载",
+        "安装",
+        "更新",
     ];
     WORDS.iter().any(|w| file_stem_lower.contains(w))
 }
@@ -794,7 +828,11 @@ pub fn resolve_entry(path: &Path) -> EntryResolution {
 /// 返回 `(版本串, 本次使用的方式)`；方式回写配置供下次复用。`exe` 是已选定的入口可执行文件
 /// （由 `resolve_entry` 解析得到：用户选的文件、或目录过滤后唯一/用户在 GUI 选定的那个）。
 #[cfg(windows)]
-pub fn detect(exe: &Path, cwd: &Path, hint: Option<&DetectMethod>) -> Option<(String, DetectMethod)> {
+pub fn detect(
+    exe: &Path,
+    cwd: &Path,
+    hint: Option<&DetectMethod>,
+) -> Option<(String, DetectMethod)> {
     // 先按 hint 复用上次成功的方式。
     match hint {
         Some(DetectMethod::Pe) => {
@@ -804,7 +842,8 @@ pub fn detect(exe: &Path, cwd: &Path, hint: Option<&DetectMethod>) -> Option<(St
         }
         Some(DetectMethod::ExecFlag { flag }) => {
             if !win::is_gui(exe)
-                && let Ok(out) = win::run_flag(exe, flag, cwd, std::time::Duration::from_millis(2500))
+                && let Ok(out) =
+                    win::run_flag(exe, flag, cwd, std::time::Duration::from_millis(2500))
                 && let Some(ver) = extract_exec_version(&out)
             {
                 return Some((ver, DetectMethod::ExecFlag { flag: flag.clone() }));
@@ -824,7 +863,11 @@ pub fn detect(exe: &Path, cwd: &Path, hint: Option<&DetectMethod>) -> Option<(St
 }
 
 #[cfg(not(windows))]
-pub fn detect(_exe: &Path, _cwd: &Path, _hint: Option<&DetectMethod>) -> Option<(String, DetectMethod)> {
+pub fn detect(
+    _exe: &Path,
+    _cwd: &Path,
+    _hint: Option<&DetectMethod>,
+) -> Option<(String, DetectMethod)> {
     None
 }
 
@@ -834,7 +877,10 @@ mod tests {
 
     fn raw(str_product: &str, num: [u16; 4]) -> PeRaw {
         PeRaw {
-            numeric: Some(NumericVer { product: num, file: num }),
+            numeric: Some(NumericVer {
+                product: num,
+                file: num,
+            }),
             str_product: if str_product.is_empty() {
                 None
             } else {
@@ -875,7 +921,10 @@ mod tests {
     #[test]
     fn cli_proxy_api_all_empty() {
         let r = PeRaw {
-            numeric: Some(NumericVer { product: [0, 0, 0, 0], file: [0, 0, 0, 0] }),
+            numeric: Some(NumericVer {
+                product: [0, 0, 0, 0],
+                file: [0, 0, 0, 0],
+            }),
             str_product: None,
             str_file: None,
         };
@@ -892,7 +941,10 @@ mod tests {
     #[test]
     fn string_empty_falls_back_to_numeric() {
         let r = PeRaw {
-            numeric: Some(NumericVer { product: [3, 1, 0, 0], file: [3, 1, 0, 0] }),
+            numeric: Some(NumericVer {
+                product: [3, 1, 0, 0],
+                file: [3, 1, 0, 0],
+            }),
             str_product: None,
             str_file: None,
         };
@@ -912,7 +964,10 @@ mod tests {
     #[test]
     fn product_zero_falls_back_to_file() {
         let r = PeRaw {
-            numeric: Some(NumericVer { product: [0, 0, 0, 0], file: [5, 2, 1, 0] }),
+            numeric: Some(NumericVer {
+                product: [0, 0, 0, 0],
+                file: [5, 2, 1, 0],
+            }),
             str_product: None,
             str_file: None,
         };
@@ -939,17 +994,26 @@ mod tests {
     #[test]
     fn exec_skips_commit_hash_and_timestamp() {
         // 没有版本号、只有 hash / 时间戳 → None（不能误把 041a065b / 2026-06-19 当版本）。
-        assert_eq!(extract_exec_version("commit 041a065b built 2026-06-19").as_deref(), None);
+        assert_eq!(
+            extract_exec_version("commit 041a065b built 2026-06-19").as_deref(),
+            None
+        );
     }
 
     #[test]
     fn exec_plain_version_line() {
-        assert_eq!(extract_exec_version("ripgrep 14.1.0").as_deref(), Some("14.1.0"));
+        assert_eq!(
+            extract_exec_version("ripgrep 14.1.0").as_deref(),
+            Some("14.1.0")
+        );
     }
 
     #[test]
     fn exec_prerelease_preserved() {
-        assert_eq!(extract_exec_version("tool v1.2.0-rc1").as_deref(), Some("1.2.0-rc1"));
+        assert_eq!(
+            extract_exec_version("tool v1.2.0-rc1").as_deref(),
+            Some("1.2.0-rc1")
+        );
     }
 
     #[test]
@@ -965,7 +1029,8 @@ mod tests {
     #[test]
     fn help_picks_supported_flag() {
         // 帮助里有 --version → 选它。
-        let help = "Usage: tool [OPTIONS]\n  -h, --help     Print help\n  -V, --version  Print version";
+        let help =
+            "Usage: tool [OPTIONS]\n  -h, --help     Print help\n  -V, --version  Print version";
         assert_eq!(pick_flag_from_help(help), Some("--version"));
     }
 
@@ -1062,12 +1127,18 @@ mod tests {
         std::fs::write(dir.join("uninstall.exe"), b"x").unwrap();
         std::fs::write(dir.join("readme.txt"), b"x").unwrap();
         // 只剩 tool.exe（uninstall 被滤、txt 非 exe）。
-        assert_eq!(resolve_entry(&dir), EntryResolution::Single(dir.join("tool.exe")));
+        assert_eq!(
+            resolve_entry(&dir),
+            EntryResolution::Single(dir.join("tool.exe"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn resolve_entry_missing_path_is_none() {
-        assert_eq!(resolve_entry(&pb(r"C:\definitely\nonexistent\path")), EntryResolution::None);
+        assert_eq!(
+            resolve_entry(&pb(r"C:\definitely\nonexistent\path")),
+            EntryResolution::None
+        );
     }
 }

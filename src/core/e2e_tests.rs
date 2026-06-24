@@ -19,8 +19,7 @@ fn e2e_ripgrep_download_extract() {
     assert!(!release.assets.is_empty(), "release 应包含资源");
 
     // 2. 选出 Windows x86_64 资源。
-    let asset =
-        github::select_asset(&release, "windows", "x86_64", None).expect("未选出匹配资源");
+    let asset = github::select_asset(&release, "windows", "x86_64", None).expect("未选出匹配资源");
     println!("选中资源: {} ({} 字节)", asset.name, asset.size);
     assert!(asset.name.to_lowercase().ends_with(".zip"));
 

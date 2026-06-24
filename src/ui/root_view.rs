@@ -1,28 +1,113 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::*;
 use gpui::prelude::FluentBuilder;
+use gpui::*;
 use gpui_component::{
-    ActiveTheme, Icon, IndexPath, Root, Theme, ThemeMode, WindowExt,
-    badge::Badge,
+    ActiveTheme, Icon, IndexPath, InteractiveElementExt, Root, Sizable, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
-    description_list::{DescriptionList, DescriptionItem},
+    description_list::{DescriptionItem, DescriptionList},
     dialog::DialogButtonProps,
+    h_flex,
     input::{Input, InputState},
     link::Link,
     notification::Notification,
+    scroll::ScrollableElement,
     select::{Select, SelectState},
-    table::{Table, TableState},
-    h_flex, v_flex,
+    table::TableState,
+    tag::Tag,
+    v_flex,
 };
 
-use crate::core::{config, platform, source, models::{InstallDir, TrackedTool, UpdateSource}};
+use crate::core::{
+    config, github, local_probe,
+    models::{InstallDir, TrackedTool},
+    platform,
+};
+use crate::ui::btn::btn;
+use crate::ui::style;
 use crate::ui::tool_card::ToolCard;
 use crate::ui::tool_table::{ToolRow, ToolStatus, ToolTableDelegate};
 
+// TODO(future): E-002 - 编辑表单其他两种形态（⋯ 子面板 / 整页钻取）
+// 当前只实现居中模态，其他形态需要更复杂的架构改动
+
+// TODO(future): E-007 - 安装目录字段提示文案和文件夹图标按钮
+// 目标："更新时解压到此目录..."，浏览按钮有文件夹图标
+
+// TODO(future): E-008 - 目标程序字段提示文案
+// 目标："用于读取本地版本；选错可随时改"
+
+// TODO(toast): E-027 - 反馈形式改为底部中间 toast
+// 当前用 window.push_notification，目标是自定义底部 toast
+
+// TODO(scan): E-026 - 新增工具已做零副作用 exe 扫描；首次探测仍需用户保存后显式触发
+
 /// 更新源的类型选项（添加表单的下拉值）。
 const SOURCE_KINDS: [&str; 5] = ["GitHub", "GitLab", "Gitee", "Website", "Manual"];
+
+/// 设置页「时区」可选项：(UTC 偏移分钟, 区域描述)，对齐 my.html 的时区列表。
+/// 下拉项首位另加「跟随系统」（偏移随系统探测、存为 None）。
+const TIMEZONES: &[(i32, &str)] = &[
+    (-720, "贝克岛 / 豪兰岛"),
+    (-660, "美属萨摩亚 / 纽埃"),
+    (-600, "夏威夷"),
+    (-570, "马克萨斯群岛"),
+    (-540, "阿拉斯加"),
+    (-480, "美西（太平洋时间）"),
+    (-420, "美国山区时间"),
+    (-360, "美国中部 / 墨西哥城"),
+    (-300, "美东（纽约 / 多伦多）"),
+    (-240, "大西洋时间 / 智利"),
+    (-210, "纽芬兰"),
+    (-180, "巴西 / 阿根廷"),
+    (-120, "南乔治亚岛"),
+    (-60, "亚速尔群岛 / 佛得角"),
+    (0, "UTC / 英国 / 葡萄牙"),
+    (60, "中欧（德国 / 法国）"),
+    (120, "东欧 / 南非 / 埃及"),
+    (180, "莫斯科 / 沙特 / 土耳其"),
+    (210, "伊朗"),
+    (240, "阿联酋 / 阿塞拜疆"),
+    (270, "阿富汗"),
+    (300, "巴基斯坦 / 乌兹别克"),
+    (330, "印度 / 斯里兰卡"),
+    (345, "尼泊尔"),
+    (360, "孟加拉 / 哈萨克"),
+    (390, "缅甸 / 科科斯群岛"),
+    (420, "泰国 / 越南 / 印尼西部"),
+    (480, "中国 / 香港 / 新加坡"),
+    (525, "澳大利亚 Eucla"),
+    (540, "日本 / 韩国"),
+    (570, "澳大利亚中部"),
+    (600, "澳大利亚东部 / 关岛"),
+    (630, "豪勋爵岛"),
+    (660, "所罗门群岛 / 新喀里多尼亚"),
+    (720, "新西兰 / 斐济"),
+    (765, "查塔姆群岛"),
+    (780, "汤加 / 萨摩亚"),
+    (840, "基里巴斯线岛"),
+];
+
+/// 「跟随系统」下拉项的显示文案（带探测到的系统偏移），如 `跟随系统（UTC+08:00）`。
+fn follow_system_label() -> String {
+    format!(
+        "跟随系统（{}）",
+        crate::core::timefmt::offset_label(platform::system_utc_offset_minutes())
+    )
+}
+
+/// 构造时区下拉的全部显示项（首位「跟随系统」，其余 `UTC±HH:MM 区域`）。
+fn timezone_items() -> Vec<SharedString> {
+    let mut items = vec![SharedString::from(follow_system_label())];
+    for (off, region) in TIMEZONES {
+        items.push(SharedString::from(format!(
+            "{} {region}",
+            crate::core::timefmt::offset_label(*off)
+        )));
+    }
+    items
+}
 
 /// 应用的页面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +116,12 @@ enum Page {
     Library,
     Settings,
     About,
+}
+
+enum AssetPreview {
+    Good(String),
+    Neutral(String),
+    Bad(String),
 }
 
 impl Page {
@@ -61,23 +152,13 @@ pub struct AppView {
     /// 切页计数：作为动画元素的 id 一部分，每次切页 +1 → 动画从头重播。
     nav_anim_seq: usize,
     table: Entity<TableState<ToolTableDelegate>>,
-    // 「添加工具」内联表单（Q7 混合输入：粘 URL→解析→回填可编辑字段）
-    tool_name_input: Entity<InputState>,
-    tool_path_input: Entity<InputState>,
-    tool_url_input: Entity<InputState>,
-    tool_owner_input: Entity<InputState>,
-    tool_repo_input: Entity<InputState>,
-    /// 源类型下拉（GitHub/GitLab/Gitee/Website/Manual）。
-    source_kind_select: Entity<SelectState<Vec<SharedString>>>,
-    /// 工具页「添加工具」内联面板是否展开。
-    show_add_tool: bool,
-    /// 工具面板展开动画的重播序号（每次打开 +1，让动画从头播）。
-    add_tool_seq: usize,
     // 「编辑工具」居中模态表单
     /// 编辑表单是否展开（居中模态）
     show_edit_modal: bool,
     /// 当前编辑的工具索引（None = 添加新工具，Some(idx) = 编辑已有工具）
     edit_tool_idx: Option<usize>,
+    /// 编辑模态进场动画序号：每次打开 +1，作为 `with_animation` 的 id 触发重播（E-003）。
+    edit_modal_seq: usize,
     edit_name_input: Entity<InputState>,
     edit_dir_input: Entity<InputState>,
     edit_repo_input: Entity<InputState>,
@@ -88,10 +169,16 @@ pub struct AppView {
     edit_exe_expanded: bool,
     /// 高级折叠区（资源匹配）是否展开
     edit_adv_expanded: bool,
+    /// 当前选中的目标程序文件名（用于多 exe 下拉选择）
+    edit_entry_selected: Option<String>,
+    /// 待处理的编辑行索引（用于从 ToolTableDelegate 传递编辑事件）
+    pub(crate) pending_edit_idx: Option<usize>,
     // 设置页
     mirror_input: Entity<InputState>,
     /// 设置页选「默认安装目录」的下拉（值为目录库条目的名称）。
     default_dir_select: Entity<SelectState<Vec<SharedString>>>,
+    /// 设置页「时区」下拉（值为时区标签；index 0 = 跟随系统）。
+    timezone_select: Entity<SelectState<Vec<SharedString>>>,
     // 库页面「新增目录」弹窗里的表单输入框
     lib_name_input: Entity<InputState>,
     lib_path_input: Entity<InputState>,
@@ -101,48 +188,17 @@ pub struct AppView {
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 配置路径 = exe 同目录（绿色/便携）；算不出时退回当前目录的 config.json。
-        let config_path = config::default_config_path()
-            .unwrap_or_else(|_| PathBuf::from("config.json"));
+        let config_path =
+            config::default_config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
         let mut config = config::load(&config_path).unwrap_or_default();
         log::info!("从配置加载了 {} 个工具", config.tools.len());
 
-        // TODO(gui-rewrite): 演示用假数据 - 展示三种目标程序状态
-        // 状态1：单exe锁定（ripgrep）
-        if let Some(tool) = config.tools.iter_mut().find(|t| t.name.contains("ripgrep") || t.name.contains("rg")) {
-            if tool.exes.is_empty() {
-                tool.exes = vec![crate::core::models::ExeCandidate {
-                    name: "rg.exe".to_string(),
-                    sub_path: "顶层目录".to_string(),
-                    size: Some("2.4 MB".to_string()),
-                }];
-                tool.entry = Some("rg.exe".to_string());
-                tool.probe = Some(crate::core::models::ProbeResult {
-                    version: "14.1.0".to_string(),
-                    method: crate::core::models::ProbeMethod::PE,
-                    flag: None,
-                    timestamp: "2026-06-22 10:30".to_string(),
-                });
+        // 启动时只做零副作用候选刷新：目录多 exe 时不自动选择、不执行任何目标程序。
+        for tool in &mut config.tools {
+            if tool.exes.is_empty() && tool.install_dir.exists() {
+                local_probe::refresh_candidates(tool);
             }
         }
-        // 状态2：多exe下拉（bat）- 如果配置里没有bat就不演示
-        if let Some(tool) = config.tools.iter_mut().find(|t| t.name.contains("bat")) {
-            if tool.exes.is_empty() {
-                tool.exes = vec![
-                    crate::core::models::ExeCandidate {
-                        name: "bat.exe".to_string(),
-                        sub_path: "顶层目录".to_string(),
-                        size: Some("3.1 MB".to_string()),
-                    },
-                    crate::core::models::ExeCandidate {
-                        name: "bat.exe".to_string(),
-                        sub_path: "bin/".to_string(),
-                        size: Some("3.1 MB".to_string()),
-                    },
-                ];
-                tool.entry = Some("bat.exe".to_string());
-            }
-        }
-        // 状态3：未扫描（zoxide） - exes为空，保持默认
 
         // 首次缺失则探测平台并写回（Q6：首次缺失才探测）。
         if config.platform.is_none() {
@@ -178,30 +234,10 @@ impl AppView {
         let weak = table.downgrade();
         table.update(cx, |t, cx| {
             for ix in 0..t.delegate().rows.len() {
-                let (src, tag, name) = {
-                    let r = &t.delegate().rows[ix];
-                    (
-                        r.tool.source.clone(),
-                        r.tool.current_tag.clone(),
-                        r.tool.display_name(),
-                    )
-                };
-                let card = cx.new(|_| ToolCard::new(weak.clone(), ix, src, tag, name));
+                let tool = t.delegate().rows[ix].tool.clone();
+                let card = cx.new(|_| ToolCard::new(weak.clone(), ix, tool));
                 t.delegate_mut().cards.push(card);
             }
-        });
-
-        // 添加工具表单的输入框。
-        let tool_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("展示名，如 ripgrep"));
-        let tool_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("本地安装路径，如 C:\\tools\\rg"));
-        let tool_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("更新地址，如 https://github.com/BurntSushi/ripgrep"));
-        let tool_owner_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner"));
-        let tool_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("repo"));
-
-        // 源类型下拉，默认 GitHub。
-        let kind_names: Vec<SharedString> = SOURCE_KINDS.iter().map(|s| SharedString::from(*s)).collect();
-        let source_kind_select = cx.new(|cx| {
-            SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx)
         });
 
         // 目录库的名称列表（设置页默认目录下拉用）+ 默认目录对应的初始选中项。
@@ -215,16 +251,26 @@ impl AppView {
             .iter()
             .position(|d| d.path == config.default_install_dir)
             .map(IndexPath::new);
-        let default_dir_select = cx.new(|cx| {
-            SelectState::new(dir_names, default_slot, window, cx)
-        });
+        let default_dir_select = cx.new(|cx| SelectState::new(dir_names, default_slot, window, cx));
+
+        // 时区下拉：config.timezone == None → 选「跟随系统」(index 0)；否则按偏移定位。
+        let tz_slot = match config.timezone {
+            None => Some(IndexPath::new(0)),
+            Some(off) => TIMEZONES
+                .iter()
+                .position(|(o, _)| *o == off)
+                .map(|i| IndexPath::new(i + 1))
+                .or(Some(IndexPath::new(0))),
+        };
+        let timezone_select =
+            cx.new(|cx| SelectState::new(timezone_items(), tz_slot, window, cx));
 
         let mirror_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("留空表示直接从 GitHub 下载");
-            if let Some(mirror) = &config.mirror_prefix {
-                if !mirror.is_empty() {
-                    return s.default_value(mirror.clone());
-                }
+            if let Some(mirror) = &config.mirror_prefix
+                && !mirror.is_empty()
+            {
+                return s.default_value(mirror.clone());
             }
             s
         });
@@ -239,11 +285,18 @@ impl AppView {
         // 编辑表单的输入框
         let edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("工具名称"));
         let edit_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("安装目录"));
-        let edit_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 https://github.com/owner/repo"));
-        let edit_pattern_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空自动匹配，或填写子串/正则"));
-        let edit_source_kind_select = cx.new(|cx| {
-            SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx)
-        });
+        let edit_repo_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("如 https://github.com/owner/repo"));
+        let edit_pattern_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空自动匹配，或填写子串/正则"));
+
+        // 源类型下拉，默认 GitHub。
+        let kind_names: Vec<SharedString> = SOURCE_KINDS
+            .iter()
+            .map(|s| SharedString::from(*s))
+            .collect();
+        let edit_source_kind_select =
+            cx.new(|cx| SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx));
 
         Self {
             config,
@@ -252,16 +305,9 @@ impl AppView {
             nav_anim_from: Page::Tools,
             nav_anim_seq: 0,
             table,
-            tool_name_input,
-            tool_path_input,
-            tool_url_input,
-            tool_owner_input,
-            tool_repo_input,
-            source_kind_select,
-            show_add_tool: false,
-            add_tool_seq: 0,
             show_edit_modal: false,
             edit_tool_idx: None,
+            edit_modal_seq: 0,
             edit_name_input,
             edit_dir_input,
             edit_repo_input,
@@ -269,8 +315,11 @@ impl AppView {
             edit_source_kind_select,
             edit_exe_expanded: false,
             edit_adv_expanded: false,
+            edit_entry_selected: None,
+            pending_edit_idx: None,
             mirror_input,
             default_dir_select,
+            timezone_select,
             lib_name_input,
             lib_path_input,
             lib_desc_input,
@@ -341,7 +390,9 @@ impl AppView {
                 .w(px(440.))
                 .confirm()
                 .button_props(
-                    DialogButtonProps::default().ok_text("添加").cancel_text("取消"),
+                    DialogButtonProps::default()
+                        .ok_text("添加")
+                        .cancel_text("取消"),
                 )
                 .child(
                     v_flex()
@@ -351,21 +402,22 @@ impl AppView {
                         // 路径：输入框 + 「浏览…」按钮（打开系统文件夹选择器）。
                         .child({
                             let path_input_for_btn = path_input.clone();
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_sm().child("路径"))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(div().flex_1().child(Input::new(&path_input)))
-                                        .child(
-                                            Button::new("browse-dir").label("浏览…").on_click(
-                                                move |_ev, window, cx| {
-                                                    pick_dir_into(&path_input_for_btn, window, cx);
-                                                },
-                                            ),
-                                        ),
-                                )
+                            v_flex().gap_1().child(div().text_sm().child("路径")).child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().child(Input::new(&path_input)))
+                                    .child(
+                                        // my.html `.ebtn-side`：font12 + 文件夹图标（独立类，
+                                        // 字号对齐 .sm 档；与输入框等高靠并排 items_center 近似）。
+                                        btn("browse-dir")
+                                            .sm()
+                                            .icon("icons/folder.svg")
+                                            .label("浏览…")
+                                            .on_click(move |_ev, window, cx| {
+                                                pick_dir_into(&path_input_for_btn, window, cx);
+                                            }),
+                                    ),
+                            )
                         })
                         .child(field("描述（可选）", &desc_input)),
                 )
@@ -379,8 +431,8 @@ impl AppView {
                 })
                 // 取消：清空表单并关闭。
                 .on_cancel(move |_ev, window, cx| {
-                    let _ = weak_cancel
-                        .update(cx, |this, cx| this.clear_library_inputs(window, cx));
+                    let _ =
+                        weak_cancel.update(cx, |this, cx| this.clear_library_inputs(window, cx));
                     true
                 })
         });
@@ -410,9 +462,12 @@ impl AppView {
 
     /// 清空「新增目录」弹窗的三个输入框。
     fn clear_library_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.lib_name_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.lib_path_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.lib_desc_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.lib_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.lib_path_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.lib_desc_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     /// 「库」页面：删除第 `ix` 条命名目录。
@@ -425,157 +480,6 @@ impl AppView {
             log::error!("保存配置失败: {e:#}");
         }
         self.refresh_dir_selects(window, cx);
-        cx.notify();
-    }
-
-    /// 切换「添加工具」内联面板。打开时重播展开动画（保留输入，便于连续添加）。
-    fn toggle_add_tool(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.show_add_tool = !self.show_add_tool;
-        if self.show_add_tool {
-            self.add_tool_seq = self.add_tool_seq.wrapping_add(1);
-        }
-        cx.notify();
-    }
-
-    /// 解析「更新地址」URL：识别得出就回填源类型 + owner/repo，名称为空时顺带填 repo。
-    fn parse_tool_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.tool_url_input.read(cx).value().trim().to_string();
-        let Some(src) = source::parse_source_url(&url) else {
-            log::info!("无法识别的更新地址：{url}");
-            return;
-        };
-        // 把解析结果回填到可编辑字段（Q7 混合：识别后可核对/修正）。
-        let (kind, owner, repo) = match &src {
-            UpdateSource::GitHub { owner, repo } => ("GitHub", owner.clone(), repo.clone()),
-            UpdateSource::Gitee { owner, repo } => ("Gitee", owner.clone(), repo.clone()),
-            UpdateSource::GitLab { project, .. } => ("GitLab", String::new(), project.clone()),
-            UpdateSource::Website { .. } => ("Website", String::new(), String::new()),
-            UpdateSource::Manual => ("Manual", String::new(), String::new()),
-        };
-        self.source_kind_select.update(cx, |s, cx| {
-            s.set_selected_value(&SharedString::from(kind), window, cx);
-        });
-        self.tool_owner_input.update(cx, |s, cx| s.set_value(owner.clone(), window, cx));
-        self.tool_repo_input.update(cx, |s, cx| s.set_value(repo.clone(), window, cx));
-        // 名称留空时默认取 repo。
-        if self.tool_name_input.read(cx).value().trim().is_empty() && !repo.is_empty() {
-            self.tool_name_input.update(cx, |s, cx| s.set_value(repo.clone(), window, cx));
-        }
-        cx.notify();
-    }
-
-    /// 从表单的「源类型 + owner/repo + url」字段拼出 `UpdateSource`。
-    fn build_source(&self, cx: &Context<Self>) -> Option<UpdateSource> {
-        let kind = self
-            .source_kind_select
-            .read(cx)
-            .selected_value()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "GitHub".into());
-        let owner = self.tool_owner_input.read(cx).value().trim().to_string();
-        let repo = self.tool_repo_input.read(cx).value().trim().to_string();
-        let url = self.tool_url_input.read(cx).value().trim().to_string();
-        match kind.as_str() {
-            "GitHub" => {
-                if owner.is_empty() || repo.is_empty() {
-                    return None;
-                }
-                Some(UpdateSource::GitHub { owner, repo })
-            }
-            "Gitee" => {
-                if owner.is_empty() || repo.is_empty() {
-                    return None;
-                }
-                Some(UpdateSource::Gitee { owner, repo })
-            }
-            "GitLab" => {
-                if repo.is_empty() {
-                    return None;
-                }
-                // repo 字段当作 project 路径；host 从 URL 取，缺省 gitlab.com。
-                let host = source::parse_source_url(&url)
-                    .and_then(|s| match s {
-                        UpdateSource::GitLab { host, .. } => Some(host),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "gitlab.com".into());
-                Some(UpdateSource::GitLab { host, project: repo })
-            }
-            "Website" => Some(UpdateSource::Website {
-                url,
-                version_regex: None,
-                asset_regex: None,
-            }),
-            "Manual" => Some(UpdateSource::Manual),
-            _ => None,
-        }
-    }
-
-    fn add_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.tool_name_input.read(cx).value().trim().to_string();
-        let path = self.tool_path_input.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            log::info!("添加工具：本地路径为空，忽略");
-            return;
-        }
-        let Some(source) = self.build_source(cx) else {
-            log::info!("添加工具：更新源信息不完整，忽略");
-            return;
-        };
-        // 名称缺省取仓库名 / 源类型。
-        let name = if name.is_empty() {
-            match &source {
-                UpdateSource::GitHub { repo, .. } | UpdateSource::Gitee { repo, .. } => repo.clone(),
-                UpdateSource::GitLab { project, .. } => {
-                    project.rsplit('/').next().unwrap_or(project).to_string()
-                }
-                _ => source.kind_label().to_string(),
-            }
-        } else {
-            name
-        };
-
-        let tool = TrackedTool {
-            name,
-            install_dir: PathBuf::from(&path),
-            source,
-            asset_pattern: None,
-            current_tag: None,
-            current_version: None,
-            last_checked: None,
-            // TODO(gui-rewrite): 实际扫描目录得到 exes
-            exes: Vec::new(),
-            entry: None,
-            probe: None,
-        };
-        self.config.tools.push(tool.clone());
-        let weak = self.table.downgrade();
-        self.table.update(cx, |t, cx| {
-            // 新行索引 = 追加前的行数；卡与行同序 push，保证 cards[row_ix] 对齐。
-            let ix = t.delegate().rows.len();
-            let (src, tag, name) = (
-                tool.source.clone(),
-                tool.current_tag.clone(),
-                tool.display_name(),
-            );
-            t.delegate_mut().rows.push(ToolRow::new(tool));
-            let card = cx.new(|_| ToolCard::new(weak.clone(), ix, src, tag, name));
-            t.delegate_mut().cards.push(card);
-            cx.notify();
-        });
-        // 清空表单（便于连续添加）。
-        for input in [
-            &self.tool_name_input,
-            &self.tool_path_input,
-            &self.tool_url_input,
-            &self.tool_owner_input,
-            &self.tool_repo_input,
-        ] {
-            input.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存配置失败: {e:#}");
-        }
         cx.notify();
     }
 
@@ -605,7 +509,11 @@ impl AppView {
     /// 切换明暗主题：翻转当前模式 → `Theme::change` 即时套用 → 写回 `config.theme` 持久化。
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let to_dark = !cx.theme().is_dark();
-        let mode = if to_dark { ThemeMode::Dark } else { ThemeMode::Light };
+        let mode = if to_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
         Theme::change(mode, Some(window), cx);
         self.config.theme = Some(if to_dark { "dark" } else { "light" }.to_string());
         if let Err(e) = config::save(&self.config, &self.config_path) {
@@ -623,7 +531,23 @@ impl AppView {
             .selected_value()
             .and_then(|name| self.dir_path_by_name(name));
 
-        self.config.mirror_prefix = if mirror.is_empty() { None } else { Some(mirror) };
+        // 时区：下拉首项（index 0）= 跟随系统（存 None）；其余按列表偏移存分钟值。
+        let items = timezone_items();
+        let tz_idx = self
+            .timezone_select
+            .read(cx)
+            .selected_value()
+            .and_then(|v| items.iter().position(|it| it == v));
+        self.config.timezone = match tz_idx {
+            Some(i) if i >= 1 => Some(TIMEZONES[i - 1].0),
+            _ => None,
+        };
+
+        self.config.mirror_prefix = if mirror.is_empty() {
+            None
+        } else {
+            Some(mirror)
+        };
         if let Some(dir) = default_dir {
             self.config.default_install_dir = dir;
         }
@@ -634,6 +558,73 @@ impl AppView {
             log::info!("设置已保存");
         }
         cx.notify();
+    }
+
+    /// 设置侧栏角标外形并立即持久化（段控点击即生效，实时预览）。
+    fn set_badge_style(&mut self, style: &str, cx: &mut Context<Self>) {
+        self.config.badge_style = Some(style.to_string());
+        if let Err(e) = config::save(&self.config, &self.config_path) {
+            log::error!("保存角标样式失败: {e:#}");
+        }
+        cx.notify();
+    }
+
+    /// 当前生效的展示时区偏移（分钟）：config 显式值优先，否则跟随系统探测。
+    fn effective_offset(&self) -> i32 {
+        self.config
+            .timezone
+            .unwrap_or_else(platform::system_utc_offset_minutes)
+    }
+
+    /// 侧栏角标样式段控（my.html `.esrc`：药丸按钮，选中走 primary 实底；点击即时生效）。
+    fn badge_seg(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
+        let bg = theme.background;
+        let cur = self.config.badge_style.as_deref().unwrap_or("sat").to_string();
+
+        let opts = [
+            ("sat", "卫星浮标"),
+            ("square", "方形角标"),
+            ("dot", "圆点"),
+        ];
+        let mut row = h_flex().gap(px(5.)).flex_wrap();
+        for (key, label) in opts {
+            let active = cur == key;
+            row = row.child(
+                h_flex()
+                    .id(key)
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(20.))
+                    .border_1()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .map(|b| {
+                        if active {
+                            b.bg(primary)
+                                .text_color(primary_fg)
+                                .border_color(primary)
+                                .font_weight(FontWeight::MEDIUM)
+                        } else {
+                            b.bg(bg)
+                                .text_color(muted)
+                                .border_color(border)
+                                .hover(|s| s.border_color(muted))
+                        }
+                    })
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _ev, _w, cx| this.set_badge_style(key, cx)),
+                    ),
+            );
+        }
+        row
     }
 
     /// 重新探测平台并写回配置（关于页按钮；Q6：连微架构一起刷）。
@@ -650,12 +641,17 @@ impl AppView {
     /// 渲染编辑表单（居中模态）。
     fn render_edit_modal(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_new = self.edit_tool_idx.is_none();
-        let title = if is_new { "添加工具" } else { "编辑工具" };
+        let title = if is_new {
+            "添加工具"
+        } else {
+            "编辑工具"
+        };
 
         let theme = cx.theme();
         let bg = theme.background;
         let border = theme.border;
         let radius_lg = theme.radius_lg;
+        let overlay = theme.overlay;
 
         // 遮罩层 + 对话框容器
         div()
@@ -664,95 +660,137 @@ impl AppView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::black().opacity(0.5))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _window, cx| {
-                this.close_edit_modal(cx);
-            }))
+            .bg(overlay) // E-003: 使用主题 overlay token 而非固定黑色
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.close_edit_modal(cx);
+                }),
+            )
             .child(
-                // 对话框（阻止点击事件冒泡到遮罩层）
-                div()
-                    .w(px(560.))
-                    .max_h(relative(0.9))
+                // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。
+                // 关键：`max_h` 给整卡封顶，中段 `flex_1().min_h_0()` 才能在内容超高时
+                // **收缩并滚动**——少了 `min_h_0`，flex 子项不会缩到内容高度以下，于是卡片
+                // 撑过 max_h、底部按钮被挤出窗口（这正是「按钮没了 / 内容溢出」的根因）。
+                // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
+                v_flex()
+                    .w(px(540.)) // E-003: 从 560px 改为 540px
+                    .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
                     .bg(bg)
                     .rounded(radius_lg)
                     .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_ev, _window, _cx| {
-                        // Do nothing to prevent click from propagating
+                    .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                        // gpui 的空 handler **不会**自动阻断冒泡——必须显式 stop_propagation，
+                        // 否则点「保存」的 mouse_down 会冒泡到遮罩层 → close_edit_modal 先跑、
+                        // 模态连同保存按钮一起销毁，mouse_up 时按钮已不在 → on_click 永不触发。
+                        cx.stop_propagation();
                     })
+                    // 头部：标题 + 来源 chip + 关闭按钮（flex-none，自然高度常驻）。
                     .child(
-                        v_flex()
-                            .size_full()
-                            // 头部：标题 + 关闭按钮
+                        h_flex()
+                            .flex_shrink_0()
+                            .justify_between()
+                            .items_center()
+                            .p_4()
+                            .border_b_1()
+                            .border_color(border)
                             .child(
                                 h_flex()
-                                    .justify_between()
+                                    .gap_2()
                                     .items_center()
-                                    .p_4()
-                                    .border_b_1()
-                                    .border_color(border)
                                     .child(
                                         div()
                                             .text_lg()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(title)
+                                            .child(title),
                                     )
-                                    .child(
-                                        Button::new("close-edit")
-                                            .ghost()
-                                            .icon(Icon::empty().path("icons/x.svg"))
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.close_edit_modal(cx);
-                                            }))
-                                    )
+                                    // E-004: 添加来源 chip
+                                    .when(!is_new, |this| {
+                                        this.child(
+                                            Tag::new()
+                                                .small()
+                                                .rounded_full()
+                                                .bg(gpui::transparent_black())
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_size(px(11.))
+                                                .child("GitHub"),
+                                        )
+                                    }),
                             )
-                            // 滚动体：表单内容
                             .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_y_hidden()
-                                    .overflow_x_hidden()
-                                    .child(self.render_edit_form(cx))
-                            )
-                            // 底部：取消 / 保存按钮
-                            .child(
-                                h_flex()
-                                    .justify_end()
-                                    .gap_2()
-                                    .p_4()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .child(
-                                        Button::new("cancel-edit")
-                                            .ghost()
-                                            .label("取消")
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.close_edit_modal(cx);
-                                            }))
-                                    )
-                                    .child(
-                                        Button::new("save-edit")
-                                            .primary()
-                                            .label("保存")
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.save_edit_form(window, cx);
-                                            }))
-                                    )
-                            )
+                                Button::new("close-edit")
+                                    .ghost()
+                                    .icon(Icon::empty().path("icons/x.svg"))
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.close_edit_modal(cx);
+                                    })),
+                            ),
                     )
+                    // 滚动体：表单内容。`min_h_0` 让它能缩到 max_h 之内并出现滚动条。
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .overflow_x_hidden()
+                            .child(self.render_edit_form(cx)),
+                    )
+                    // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .justify_end()
+                            .gap_2()
+                            .p_4()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                btn("cancel-edit").label("取消").on_click(cx.listener(
+                                    |this, _ev, _window, cx| {
+                                        this.close_edit_modal(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn("save-edit")
+                                    .primary()
+                                    .icon("icons/save.svg")
+                                    .label("保存")
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.save_edit_form(window, cx);
+                                    })),
+                            ),
+                    )
+                    // E-003: ctxin 进场动画——淡入 + 轻微上移收敛（每次打开重播）。
+                    .with_animation(
+                        ("edit-modal-in", self.edit_modal_seq),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |this, delta| this.opacity(delta).top(px((1.0 - delta) * -6.0)).relative(),
+                    ),
             )
     }
 
     /// 渲染编辑表单内容。
     fn render_edit_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tool = self.edit_tool_idx.and_then(|idx| self.config.tools.get(idx));
+        let tool = self
+            .edit_tool_idx
+            .and_then(|idx| self.config.tools.get(idx));
 
         v_flex()
+            .w_full()
             .gap_4()
             .p_4()
             // 名称
-            .child(self.render_form_field("名称", &self.edit_name_input, None))
+            .child(self.render_form_field("名称", &self.edit_name_input, None, true, cx)) // E-006: 必填
             // 安装目录
-            .child(self.render_form_field_with_browse("安装目录", &self.edit_dir_input))
+            .child(self.render_form_field_with_browse(
+                "安装目录",
+                &self.edit_dir_input,
+                true,
+                Some("更新时会把资源解压到此目录；也是读取本地版本的锚点。"),
+                cx,
+            )) // E-004 / E-006
             // 目标程序（三种状态）
             .child(self.render_entry_field(tool, cx))
             // 探测结果回显
@@ -771,12 +809,26 @@ impl AppView {
         label: &'static str,
         input: &Entity<InputState>,
         hint: Option<&'static str>,
+        required: bool, // E-006: 新增必填参数
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
+        let danger = theme.danger;
+        let muted = theme.muted_foreground;
         v_flex()
+            .w_full()
             .gap_1()
-            .child(div().text_sm().child(label))
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().child(label))
+                    .when(required, |this| {
+                        // V-002: 必填星号用主题 danger token，不再硬编码红色。
+                        this.child(div().text_sm().text_color(danger).child("*"))
+                    }),
+            )
             .when_some(hint, |this, h| {
-                this.child(div().text_xs().text_color(gpui::rgb(0x999999)).child(h))
+                this.child(div().text_xs().text_color(muted).child(h))
             })
             .child(Input::new(input))
     }
@@ -786,23 +838,46 @@ impl AppView {
         &self,
         label: &'static str,
         input: &Entity<InputState>,
+        required: bool, // E-006: 新增必填参数
+        hint: Option<&'static str>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
+        let danger = theme.danger;
+        let muted = theme.muted_foreground;
         let input_for_btn = input.clone();
         v_flex()
+            .w_full()
             .gap_1()
-            .child(div().text_sm().child(label))
             .child(
                 h_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().child(label))
+                    .when(required, |this| {
+                        this.child(div().text_sm().text_color(danger).child("*"))
+                    }),
+            )
+            // E-004: 安装目录提示文案。
+            .when_some(hint, |this, h| {
+                this.child(div().text_xs().text_color(muted).child(h))
+            })
+            .child(
+                h_flex()
+                    .w_full()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(input)))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(input)))
                     .child(
-                        Button::new("browse-edit-dir")
-                            .ghost()
+                        // E-004: 浏览按钮带文件夹图标。my.html `.ebtn-side`：font12 → 用 .sm()。
+                        btn("browse-edit-dir")
+                            .sm()
+                            .flex_shrink_0()
+                            .icon("icons/folder.svg")
                             .label("浏览…")
                             .on_click(move |_ev, window, cx| {
                                 pick_dir_into(&input_for_btn, window, cx);
-                            })
-                    )
+                            }),
+                    ),
             )
     }
 
@@ -813,107 +888,159 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let danger = theme.danger;
+        let muted = theme.muted_foreground;
+        let info = theme.info;
         let empty_vec = Vec::new();
         let exes = tool.map(|t| &t.exes).unwrap_or(&empty_vec);
 
         v_flex()
             .gap_1()
-            .child(div().text_sm().child("目标程序"))
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().child("目标程序"))
+                    // V-002: 必填星号用 danger token。
+                    .child(div().text_sm().text_color(danger).child("*")),
+            )
+            // E-005: 目标程序用途提示。
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("用于读取本地版本；选错可随时改。"),
+            )
             .when(exes.len() > 1, |this| {
+                // E-006: field-note 浅 info 软底。统一走 style::soft_tint（替代手写 opacity）。
+                let tint = style::soft_tint(info);
                 this.child(
                     div()
-                        .text_xs()
-                        .text_color(theme.info)
-                        .child(format!("目录里有 {} 个可执行文件，请选择一个", exes.len()))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(tint.bg)
+                        .border_1()
+                        .border_color(tint.border)
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Icon::empty()
+                                        .path("icons/info.svg")
+                                        .size(px(style::dims::ICON_XS))
+                                        .text_color(tint.fg),
+                                )
+                                .child(div().text_xs().text_color(tint.fg).child(format!(
+                                    "目录里有 {} 个可执行文件，请选择一个",
+                                    exes.len()
+                                ))),
+                        ),
                 )
             })
-            .child(
-                if exes.is_empty() {
-                    // 状态3：未扫描提示
-                    div()
-                        .p_3()
-                        .rounded(theme.radius)
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(Icon::empty().path("icons/file.svg").text_color(theme.muted_foreground))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("先选好安装目录，再扫描可执行文件")
-                                )
-                        )
-                        .into_any_element()
-                } else if exes.len() == 1 {
-                    // 状态1：单exe锁定态
-                    let exe = &exes[0];
-                    div()
-                        .p_3()
-                        .rounded(theme.radius)
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(Icon::empty().path("icons/file.svg"))
-                                .child(
-                                    v_flex()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(exe.name.clone())
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("{} · {}",
-                                                    exe.size.as_deref().unwrap_or("—"),
-                                                    exe.sub_path
-                                                ))
-                                        )
-                                )
-                        )
-                        .into_any_element()
-                } else {
-                    // 状态2：多exe下拉选择器
-                    self.render_exe_dropdown(tool.unwrap(), cx).into_any_element()
-                }
-            )
+            .child(if exes.is_empty() {
+                // 状态3：未扫描提示
+                div()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::empty()
+                                    .path("icons/file.svg")
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("先选好安装目录，再扫描可执行文件"),
+                            ),
+                    )
+                    .into_any_element()
+            } else if exes.len() == 1 {
+                // 状态1：单exe锁定态
+                let exe = &exes[0];
+                div()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::empty().path("icons/file.svg"))
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(exe.name.clone()),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            format!(
+                                                "{} · {}",
+                                                exe.size.as_deref().unwrap_or("—"),
+                                                exe.sub_path
+                                            ),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                // 状态2：多exe下拉选择器
+                self.render_exe_dropdown(tool.unwrap(), cx)
+                    .into_any_element()
+            })
     }
 
     /// 渲染多exe下拉选择器。
-    fn render_exe_dropdown(
-        &self,
-        tool: &TrackedTool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_exe_dropdown(&self, tool: &TrackedTool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let selected = tool.exes.iter()
-            .find(|e| Some(&e.name) == tool.entry.as_ref())
+        // E-008: 选中态读「暂存选择」(edit_entry_selected，存 rel_key)，不读 live config；
+        // 暂存为空时回退工具已存的 entry，再回退首个候选。先按 rel_key 匹配、再按文件名兜底。
+        let staged = self.edit_entry_selected.as_deref();
+        let resolve = |key: &str| {
+            tool.exes
+                .iter()
+                .find(|e| e.rel_key() == key)
+                .or_else(|| tool.exes.iter().find(|e| e.name == key))
+        };
+        let selected = staged
+            .and_then(resolve)
+            .or_else(|| tool.entry.as_deref().and_then(resolve))
             .or_else(|| tool.exes.first());
+        let selected_key = selected.map(|e| e.rel_key());
 
         div()
             .relative()
             .child(
-                // 触发器
-                Button::new("exe-dropdown-trigger")
-                    .ghost()
+                // E-010: 触发器改为带边框的输入型下拉控件
+                div()
+                    .id("exe-dropdown-trigger")
                     .w_full()
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.edit_exe_expanded = !this.edit_exe_expanded;
-                        cx.notify();
-                    }))
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.ring))
+                    .when(self.edit_exe_expanded, |s| {
+                        s.border_color(theme.ring).shadow_sm()
+                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -933,28 +1060,39 @@ impl AppView {
                                                         .text_sm()
                                                         .font_family(theme.mono_font_family.clone())
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .child(exe.name.clone())
+                                                        .child(exe.name.clone()),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
-                                                        .child(format!("{} · {}",
+                                                        .child(format!(
+                                                            "{} · {}",
                                                             exe.size.as_deref().unwrap_or("—"),
                                                             exe.sub_path
-                                                        ))
-                                                )
+                                                        )),
+                                                ),
                                         )
-                                    })
+                                    }),
                             )
                             .child(
                                 Icon::empty()
                                     .path("icons/chevron-down.svg")
+                                    .size(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    // E-010: chevron 旋转（TODO: 动画需要复杂的 ID 管理）
                                     .when(self.edit_exe_expanded, |ic| {
                                         ic.text_color(theme.primary)
-                                    })
-                            )
+                                    }),
+                            ),
                     )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.edit_exe_expanded = !this.edit_exe_expanded;
+                            cx.notify();
+                        }),
+                    ),
             )
             .when(self.edit_exe_expanded, |container| {
                 container.child(
@@ -971,71 +1109,68 @@ impl AppView {
                         .border_color(theme.border)
                         .shadow_lg()
                         .child(
-                            v_flex()
-                                .children(
-                                    tool.exes.iter().enumerate().map(|(i, exe)| {
-                                        let is_selected = Some(&exe.name) == tool.entry.as_ref();
-                                        let exe_name = exe.name.clone();
-                                        let exe_sub = exe.sub_path.clone();
-                                        let exe_size = exe.size.clone();
-                                        Button::new(("exe-item", i))
-                                            .ghost()
+                            v_flex().children(tool.exes.iter().enumerate().map(|(i, exe)| {
+                                let exe_key = exe.rel_key();
+                                let is_selected = selected_key.as_deref() == Some(exe_key.as_str());
+                                let exe_sub = exe.sub_path.clone();
+                                let exe_size = exe.size.clone();
+                                let exe_key_for_click = exe_key.clone();
+                                Button::new(("exe-item", i))
+                                    .ghost()
+                                    .w_full()
+                                    .when(i > 0, |b| b.border_t_1().border_color(theme.border))
+                                    .when(is_selected, |b| b.primary())
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        // E-008: 只暂存选择（rel_key），保存时才写回 config；取消则丢弃。
+                                        this.edit_entry_selected = Some(exe_key_for_click.clone());
+                                        log::info!("暂存目标程序选择: {}", exe_key_for_click);
+                                        this.edit_exe_expanded = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
                                             .w_full()
-                                            .when(i > 0, |b| b.border_t_1().border_color(theme.border))
-                                            .when(is_selected, |b| b.primary())
-                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                                if let Some(_idx) = this.edit_tool_idx {
-                                                    // TODO(gui-rewrite): 写回 tool.entry
-                                                    log::info!("选中exe: {}", exe_name);
-                                                }
-                                                this.edit_exe_expanded = false;
-                                                cx.notify();
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().w(px(16.)).when(is_selected, |this| {
+                                                this.child(
+                                                    Icon::empty()
+                                                        .path("icons/check.svg")
+                                                        .size(px(14.))
+                                                        .text_color(theme.primary),
+                                                )
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .items_center()
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .w(px(16.))
-                                                            .when(is_selected, |this| {
-                                                                this.child(
-                                                                    Icon::empty()
-                                                                        .path("icons/check.svg")
-                                                                        .size(px(14.))
-                                                                        .text_color(theme.primary)
-                                                                )
-                                                            })
-                                                    )
-                                                    .child(
-                                                        v_flex()
-                                                            .flex_1()
-                                                            .gap_0p5()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_family(theme.mono_font_family.clone())
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .child(exe.name.clone())
+                                                            .text_sm()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(theme.muted_foreground)
-                                                                    .child(exe_sub)
-                                                            )
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(exe.name.clone()),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
                                                             .text_color(theme.muted_foreground)
-                                                            .child(exe_size.unwrap_or_else(|| "—".to_string()))
-                                                    )
+                                                            .child(exe_sub),
+                                                    ),
                                             )
-                                    })
-                                )
-                        )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        exe_size.unwrap_or_else(|| "—".to_string()),
+                                                    ),
+                                            ),
+                                    )
+                            })),
+                        ),
                 )
             })
     }
@@ -1059,82 +1194,109 @@ impl AppView {
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
-                    .child(
-                        if let Some(p) = probe {
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_base()
-                                                        .font_family(theme.mono_font_family.clone())
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(p.version.clone())
+                    .child(if let Some(p) = probe {
+                        // E-013: 两行结构布局
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                // 第一行：版本 + 方式芯片
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(p.version.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .text_size(px(10.5))
+                                            .rounded_full()
+                                            // E-016: 使用主题 token 而非硬编码
+                                            .bg(match p.method {
+                                                crate::core::models::ProbeMethod::PE => theme.info,
+                                                crate::core::models::ProbeMethod::Exec => {
+                                                    theme.warning
+                                                }
+                                            })
+                                            .text_color(theme.background)
+                                            // E-015: 使用实际 flag 而非固定 --version
+                                            .child(match p.method {
+                                                crate::core::models::ProbeMethod::PE => {
+                                                    "PE 资源".to_string()
+                                                }
+                                                crate::core::models::ProbeMethod::Exec => {
+                                                    format!(
+                                                        "执行 {}",
+                                                        p.flag.as_deref().unwrap_or("--version")
+                                                    )
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                // 第二行：时间戳 + 重新探测按钮
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "探测于 {}",
+                                                crate::core::timefmt::local_from_utc_string(
+                                                    &p.timestamp,
+                                                    self.effective_offset()
                                                 )
-                                                .child(
-                                                    div()
-                                                        .px(px(8.))
-                                                        .py(px(3.))
-                                                        .text_size(px(10.5))
-                                                        .rounded_full()
-                                                        .bg(match p.method {
-                                                            crate::core::models::ProbeMethod::PE => gpui::rgb(0xe0f2fe),
-                                                            crate::core::models::ProbeMethod::Exec => gpui::rgb(0xfef3c7),
-                                                        })
-                                                        .child(match p.method {
-                                                            crate::core::models::ProbeMethod::PE => "PE 资源",
-                                                            crate::core::models::ProbeMethod::Exec => "执行 --version",
-                                                        })
-                                                )
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("探测于 {}", p.timestamp))
-                                        )
-                                )
-                                .child(
-                                    Button::new("reprobe")
-                                        .ghost()
-                                        .label("重新探测")
-                                        .on_click(cx.listener(|_this, _ev, _window, _cx| {
-                                            // TODO(gui-rewrite): 重新探测逻辑
-                                            log::info!("重新探测本地版本");
-                                        }))
-                                )
-                                .into_any_element()
-                        } else {
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("尚未探测本地版本")
-                                )
-                                .child(
-                                    Button::new("probe")
-                                        .ghost()
-                                        .label("探测")
-                                        .on_click(cx.listener(|_this, _ev, _window, _cx| {
-                                            // TODO(gui-rewrite): 探测逻辑
-                                            log::info!("探测本地版本");
-                                        }))
-                                )
-                                .into_any_element()
-                        }
-                    )
+                                            )),
+                                    )
+                                    .child(
+                                        // my.html `.reprobe`：font11 / padding4·10 / muted 字
+                                        // （独立类，非 .btn；用 xs 档 + 覆盖 px/py + muted 文字）。
+                                        btn("reprobe")
+                                            .xs()
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .text_color(theme.muted_foreground)
+                                            .icon("icons/refresh.svg")
+                                            .label("重新探测")
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.probe_current_edit_tool(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("尚未探测本地版本"),
+                            )
+                            .child(
+                                btn("probe")
+                                    .xs()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .text_color(theme.muted_foreground)
+                                    .icon("icons/refresh.svg")
+                                    .label("探测")
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.probe_current_edit_tool(window, cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    }),
             )
     }
 
@@ -1144,27 +1306,111 @@ impl AppView {
 
         v_flex()
             .gap_1()
-            .child(div().text_sm().child("更新源"))
             .child(
                 h_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().child("更新源"))
+                    .child(
+                        // V-002: 必填星号用 danger token。
+                        div().text_sm().text_color(theme.danger).child("*"),
+                    ),
+            )
+            .child(
+                // E-017: 5个独立pill按钮，非GitHub标记"即将"
+                h_flex()
                     .gap_2()
-                    .p_1()
-                    .rounded(theme.radius)
-                    .bg(theme.secondary)
                     .child(
                         Button::new("src-github")
                             .label("GitHub")
                             .primary()
-                            .rounded(px(6.))
+                            .rounded(px(16.))
+                            .px(px(14.))
+                            .py(px(6.)),
                     )
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .text_sm()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(16.))
+                            .bg(theme.secondary)
                             .text_color(theme.muted_foreground)
-                            .child("GitLab / Gitee / Website / Manual (即将)")
+                            .text_size(px(13.))
+                            .child(
+                                h_flex().gap_1().items_center().child("GitLab").child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .text_size(px(9.))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .text_color(theme.muted_foreground)
+                                        .child("即将"),
+                                ),
+                            ),
                     )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(16.))
+                            .bg(theme.secondary)
+                            .text_color(theme.muted_foreground)
+                            .text_size(px(13.))
+                            .child(
+                                h_flex().gap_1().items_center().child("Gitee").child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .text_size(px(9.))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .text_color(theme.muted_foreground)
+                                        .child("即将"),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(16.))
+                            .bg(theme.secondary)
+                            .text_color(theme.muted_foreground)
+                            .text_size(px(13.))
+                            .child(
+                                h_flex().gap_1().items_center().child("网站").child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .text_size(px(9.))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .text_color(theme.muted_foreground)
+                                        .child("即将"),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(16.))
+                            .bg(theme.secondary)
+                            .text_color(theme.muted_foreground)
+                            .text_size(px(13.))
+                            .child(
+                                h_flex().gap_1().items_center().child("手动").child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .text_size(px(9.))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .text_color(theme.muted_foreground)
+                                        .child("即将"),
+                                ),
+                            ),
+                    ),
             )
     }
 
@@ -1173,48 +1419,85 @@ impl AppView {
         let theme = cx.theme();
         let url = self.edit_repo_input.read(cx).value();
 
-        // 简单解析逻辑（实际应该调用 source::parse_source_url）
+        // 真实解析逻辑：直接调用 parse_source_url。除展示文案外，
+        // 解析成功还附带仓库主页 URL（供 E-011 的「打开仓库」链接用）。
         let parse_result = if url.trim().is_empty() {
             None
-        } else if url.contains("github.com") {
-            Some(("GitHub", "owner", "repo"))
         } else {
-            Some(("Unknown", "", ""))
+            match crate::core::source::parse_source_url(&url) {
+                Some(src) => {
+                    let repo_url = src.repo_url();
+                    let (kind, owner, repo) = match &src {
+                        crate::core::models::UpdateSource::GitHub { owner, repo } => {
+                            ("GitHub", owner.clone(), repo.clone())
+                        }
+                        crate::core::models::UpdateSource::Gitee { owner, repo } => {
+                            ("Gitee", owner.clone(), repo.clone())
+                        }
+                        crate::core::models::UpdateSource::GitLab { host, project } => {
+                            ("GitLab", host.clone(), project.clone())
+                        }
+                        _ => ("Unknown", String::new(), String::new()),
+                    };
+                    Some((kind, owner, repo, repo_url))
+                }
+                None => Some(("Unknown", String::new(), String::new(), None)),
+            }
         };
 
         v_flex()
             .gap_1()
             .child(div().text_sm().child("仓库 URL"))
             .child(Input::new(&self.edit_repo_input))
-            .when_some(parse_result, |this, (kind, owner, repo)| {
+            .when_some(parse_result, |this, (kind, owner, repo, repo_url)| {
+                let is_valid = !owner.is_empty();
+                let tint = style::soft_tint(if is_valid { theme.success } else { theme.danger });
                 this.child(
                     div()
                         .mt_1()
                         .p_2()
                         .rounded(theme.radius)
-                        .bg(if owner.is_empty() {
-                            gpui::rgb(0xfee2e2)
-                        } else {
-                            gpui::rgb(0xdcfce7)
-                        })
+                        .bg(tint.bg)
+                        .border_1()
+                        .border_color(tint.border)
                         .child(
                             h_flex()
                                 .gap_2()
                                 .items_center()
                                 .text_xs()
+                                .text_color(tint.fg)
                                 .child(
                                     Icon::empty()
-                                        .path(if owner.is_empty() { "icons/alert-circle.svg" } else { "icons/check.svg" })
-                                        .size(px(14.))
+                                        .path(if is_valid {
+                                            "icons/check.svg"
+                                        } else {
+                                            "icons/alert-circle.svg"
+                                        })
+                                        .size(px(style::dims::ICON_XS)),
                                 )
-                                .child(
-                                    if owner.is_empty() {
-                                        "无法解析，请检查URL格式".to_string()
-                                    } else {
-                                        format!("{} → {} / {}", kind, owner, repo)
-                                    }
-                                )
-                        )
+                                .child(div().flex_1().child(if is_valid {
+                                    format!("{} → {} / {}", kind, owner, repo)
+                                } else {
+                                    "无法解析，请检查URL格式".to_string()
+                                }))
+                                // E-011: 解析成功提供「打开仓库」跳转 affordance。
+                                .when_some(repo_url.filter(|_| is_valid), |row, repo_url| {
+                                    row.child(
+                                        h_flex()
+                                            .id("open-parsed-repo")
+                                            .gap_1()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .child("打开仓库")
+                                            .child(
+                                                Icon::empty().path("icons/ext.svg").size(px(12.)),
+                                            )
+                                            .on_click(move |_ev, _window, cx| {
+                                                cx.open_url(&repo_url);
+                                            }),
+                                    )
+                                }),
+                        ),
                 )
             })
     }
@@ -1225,93 +1508,219 @@ impl AppView {
         _tool: Option<&TrackedTool>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pattern = self.edit_pattern_input.read(cx).value().trim().to_string();
+        let preview = self.asset_preview_message(pattern.as_str(), cx);
         let theme = cx.theme();
+        let radius = theme.radius;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let secondary = theme.secondary;
+        let mono = theme.mono_font_family.clone();
+        let success = theme.success;
+        let info = theme.info;
+        let danger = theme.danger;
 
-        v_flex()
-            .gap_2()
+        // E-020: 完整边框折叠容器
+        div()
+            .p_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
             .child(
-                // 折叠区头部
-                Button::new("toggle-asset-matching")
-                    .ghost()
-                    .w_full()
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.edit_adv_expanded = !this.edit_adv_expanded;
-                        cx.notify();
-                    }))
+                v_flex()
+                    .gap_3()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("高级：资源匹配规则")
+                        // 折叠区头部
+                        div()
+                            .id("toggle-asset-matching")
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _window, cx| {
+                                    this.edit_adv_expanded = !this.edit_adv_expanded;
+                                    cx.notify();
+                                }),
                             )
                             .child(
-                                Icon::empty()
-                                    .path("icons/chevron-down.svg")
-                                    .when(self.edit_adv_expanded, |ic| {
-                                        ic.text_color(theme.primary)
-                                    })
-                            )
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Icon::empty()
+                                                    .path("icons/flask.svg")
+                                                    .size(px(16.))
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child("高级：资源匹配规则"),
+                                            ),
+                                    )
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/chevron-down.svg")
+                                            .size(px(16.))
+                                            .text_color(muted)
+                                            // E-020: chevron 旋转（TODO: 动画需要复杂的 ID 管理）
+                                            .when(self.edit_adv_expanded, |ic| {
+                                                ic.text_color(primary)
+                                            }),
+                                    ),
+                            ),
                     )
-            )
-            .when(self.edit_adv_expanded, |this| {
-                this.child(
-                    v_flex()
-                        .gap_3()
-                        .p_3()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
+                    .when(self.edit_adv_expanded, |this| {
+                        this.child(
                             v_flex()
-                                .gap_1()
-                                .child(div().text_sm().child("匹配规则"))
+                                .gap_3()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("留空自动按平台匹配，或填写子串/正则覆盖")
-                                )
-                                .child(Input::new(&self.edit_pattern_input))
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_sm().child("当前平台"))
-                                .child(
-                                    div()
-                                        .p_2()
-                                        .rounded(theme.radius)
-                                        .bg(theme.secondary)
-                                        .text_xs()
-                                        .font_family(theme.mono_font_family.clone())
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_sm().child("匹配规则"))
                                         .child(
-                                            if let Some(p) = &self.config.platform {
-                                                format!("{} / {} / v{}",
-                                                    p.os,
-                                                    p.arch,
-                                                    p.amd64_level.unwrap_or(1)
-                                                )
-                                            } else {
-                                                "未探测".to_string()
-                                            }
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("留空自动按平台匹配，或填写子串/正则覆盖"),
                                         )
+                                        .child(Input::new(&self.edit_pattern_input)),
                                 )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_sm().child("当前平台"))
+                                        .child(
+                                            div()
+                                                .p_2()
+                                                .rounded(radius)
+                                                .bg(secondary)
+                                                .text_xs()
+                                                .font_family(mono)
+                                                .child(if let Some(p) = &self.config.platform {
+                                                    format!(
+                                                        "{} / {} / v{}",
+                                                        p.os,
+                                                        p.arch,
+                                                        p.amd64_level.unwrap_or(1)
+                                                    )
+                                                } else {
+                                                    "未探测".to_string()
+                                                }),
+                                        ),
+                                )
+                                .child(render_asset_preview(
+                                    preview, radius, success, info, danger,
+                                )),
                         )
-                        .child(
-                            div()
-                                .p_2()
-                                .rounded(theme.radius)
-                                .bg(gpui::rgb(0xe0f2fe))
-                                .text_xs()
-                                .child("匹配预览：自动匹配（TODO）")
-                        )
-                )
+                    }),
+            )
+    }
+
+    fn asset_preview_message(&self, pattern: &str, cx: &App) -> AssetPreview {
+        let Some(idx) = self.edit_tool_idx else {
+            return AssetPreview::Neutral("保存并检查更新后可预览资源匹配".to_string());
+        };
+        let Some(platform) = self.config.platform.as_ref() else {
+            return AssetPreview::Neutral("尚未探测当前平台".to_string());
+        };
+        let table = self.table.read(cx);
+        let Some(row) = table.delegate().rows.get(idx) else {
+            return AssetPreview::Bad("找不到当前工具行".to_string());
+        };
+        let Some(release) = row.latest.as_ref() else {
+            return AssetPreview::Neutral("先检查更新，获取 release 资源后再预览".to_string());
+        };
+        match github::select_asset(release, &platform.os, &platform.arch, Some(pattern)) {
+            Some(asset) => AssetPreview::Good(format!(
+                "匹配预览：{}（{}）",
+                asset.name,
+                format_asset_size(asset.size)
+            )),
+            None => AssetPreview::Bad("没有匹配当前平台和规则的资源".to_string()),
+        }
+    }
+
+    /// 同步表格行与对应 ⋯ 卡片快照。
+    fn sync_table_tool(&mut self, idx: usize, tool: TrackedTool, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            if let Some(row) = t.delegate_mut().rows.get_mut(idx) {
+                row.tool = tool;
+            }
+            t.delegate_mut().sync_card(idx, cx);
+        });
+    }
+
+    /// 对当前编辑中的工具执行本地版本探测。
+    fn probe_current_edit_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.edit_tool_idx else {
+            window.push_notification(Notification::info("请先保存工具，再探测本地版本"), cx);
+            return;
+        };
+        let Some(mut tool) = self.config.tools.get(idx).cloned() else {
+            window.push_notification(Notification::error("找不到要探测的工具"), cx);
+            return;
+        };
+        if let Some(entry) = self.edit_entry_selected.clone() {
+            tool.entry = Some(entry);
+        }
+        let config_path = self.config_path.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || {
+                local_probe::probe_tool(&mut tool)?;
+                Ok::<_, anyhow::Error>(tool)
             })
+            .await;
+
+            match result {
+                Ok(tool) => {
+                    let name = tool.name.clone();
+                    let version = tool
+                        .probe
+                        .as_ref()
+                        .map(|probe| probe.version.clone())
+                        .unwrap_or_else(|| "未知".to_string());
+                    let save_tool = tool.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(slot) = app.config.tools.get_mut(idx) {
+                            *slot = tool.clone();
+                        }
+                        app.sync_table_tool(idx, tool, cx);
+                        cx.notify();
+                    });
+                    let _ = smol::unblock(move || {
+                        let mut cfg = config::load(&config_path).unwrap_or_default();
+                        if let Some(slot) = cfg.tools.get_mut(idx) {
+                            *slot = save_tool;
+                        }
+                        config::save(&cfg, &config_path)
+                    })
+                    .await;
+                    let _ = cx.update(|window, cx| {
+                        window.push_notification(
+                            Notification::success(format!("{name} 本地版本：{version}")),
+                            cx,
+                        )
+                    });
+                }
+                Err(e) => {
+                    let _ = cx.update(|window, cx| {
+                        window.push_notification(
+                            Notification::error(format!("本地版本探测失败：{e:#}")),
+                            cx,
+                        )
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// 保存编辑表单。
@@ -1319,13 +1728,16 @@ impl AppView {
         let name = self.edit_name_input.read(cx).value().trim().to_string();
         let dir = self.edit_dir_input.read(cx).value().trim().to_string();
         let repo_url = self.edit_repo_input.read(cx).value().trim().to_string();
+        let pattern_value = self.edit_pattern_input.read(cx).value();
+        let asset_pattern = if pattern_value.trim().is_empty() {
+            None
+        } else {
+            Some(pattern_value.trim().to_string())
+        };
 
         if name.is_empty() || dir.is_empty() {
             log::info!("表单验证失败：名称或目录为空");
-            window.push_notification(
-                Notification::error("请填写名称和安装目录"),
-                cx,
-            );
+            window.push_notification(Notification::error("请填写名称和安装目录"), cx);
             return;
         }
 
@@ -1335,51 +1747,73 @@ impl AppView {
                 Some(s) => s,
                 None => {
                     log::warn!("解析仓库 URL 失败");
-                    window.push_notification(
-                        Notification::error("无效的仓库 URL"),
-                        cx,
-                    );
+                    window.push_notification(Notification::error("无效的仓库 URL"), cx);
                     return;
                 }
             }
         } else {
             log::info!("仓库 URL 为空，无法保存");
-            window.push_notification(
-                Notification::error("请填写仓库 URL"),
-                cx,
-            );
+            window.push_notification(Notification::error("请填写仓库 URL"), cx);
             return;
-        };
-
-        let tool = crate::core::models::TrackedTool {
-            name: name.clone(),
-            install_dir: std::path::PathBuf::from(dir.clone()),
-            source,
-            asset_pattern: None,
-            current_tag: None,
-            current_version: None,
-            last_checked: None,
-            exes: Vec::new(),
-            entry: None,
-            probe: None,
         };
 
         // 添加新工具或更新现有工具
         if let Some(idx) = self.edit_tool_idx {
-            // 编辑现有工具
+            // 编辑现有工具：目录不变时保留探测状态；目录改变时本地锚点已变，
+            // 清掉所有与旧目录绑定的版本记录（tag/version/probe/检查时间）并重扫候选（D-002）。
+            let mut dir_changed = false;
             if let Some(existing) = self.config.tools.get_mut(idx) {
-                *existing = tool.clone();
-                log::info!("更新工具：{}", tool.name);
+                let old_dir = existing.install_dir.clone();
+                existing.name = name.clone();
+                existing.install_dir = std::path::PathBuf::from(dir.clone());
+                existing.source = source;
+                existing.asset_pattern = asset_pattern;
+                if existing.install_dir != old_dir {
+                    dir_changed = true;
+                    existing.probe = None;
+                    existing.current_version = None;
+                    existing.current_tag = None;
+                    existing.last_checked = None;
+                    existing.ignored_tag = None;
+                    existing.entry = None;
+                    local_probe::refresh_candidates(existing);
+                } else if let Some(entry) = self.edit_entry_selected.clone() {
+                    existing.entry = Some(entry);
+                }
 
-                // 同步更新表格
-                self.table.update(cx, |t, _cx| {
+                log::info!("更新工具：{}", existing.name);
+
+                // 同步更新表格与卡片快照。
+                let updated = existing.clone();
+                self.sync_table_tool(idx, updated, cx);
+            }
+            // 目录变更：把该行运行态也清回 Idle，避免「版本/状态/上次检查」仍显示旧目录信息。
+            if dir_changed {
+                self.table.update(cx, |t, cx| {
                     if let Some(row) = t.delegate_mut().rows.get_mut(idx) {
-                        row.tool = tool.clone();
+                        row.latest = None;
+                        row.status = ToolStatus::Idle;
                     }
+                    cx.notify();
                 });
             }
         } else {
-            // 添加新工具
+            // 添加新工具时先做零副作用候选扫描；多 exe 仍需用户显式选择后再探测。
+            let mut tool = crate::core::models::TrackedTool {
+                name: name.clone(),
+                install_dir: std::path::PathBuf::from(dir.clone()),
+                source,
+                asset_pattern,
+                current_tag: None,
+                current_version: None,
+                last_checked: None,
+                exes: Vec::new(),
+                entry: None,
+                probe: None,
+                ignored_tag: None,
+            };
+            local_probe::refresh_candidates(&mut tool);
+
             self.config.tools.push(tool.clone());
             log::info!("添加工具：{}", tool.name);
 
@@ -1390,12 +1824,7 @@ impl AppView {
                 t.delegate_mut().rows.push(ToolRow::new(tool.clone()));
 
                 // 为新行创建卡片
-                let (src, tag, name) = (
-                    tool.source.clone(),
-                    tool.current_tag.clone(),
-                    tool.name.clone(),
-                );
-                let card = cx.new(|_| ToolCard::new(weak.clone(), row_idx, src, tag, name));
+                let card = cx.new(|_| ToolCard::new(weak.clone(), row_idx, tool.clone()));
                 t.delegate_mut().cards.push(card);
             });
         }
@@ -1403,49 +1832,96 @@ impl AppView {
         // 保存配置到文件
         if let Err(e) = crate::core::config::save(&self.config, &self.config_path) {
             log::error!("保存配置失败：{}", e);
-            window.push_notification(
-                Notification::error(format!("保存失败: {}", e)),
-                cx,
-            );
+            window.push_notification(Notification::error(format!("保存失败: {}", e)), cx);
             return;
         }
 
         self.close_edit_modal(cx);
 
         // Toast 提示
-        window.push_notification(
-            Notification::success(format!("已保存：{}", name)),
-            cx,
-        );
+        window.push_notification(Notification::success(format!("已保存：{}", name)), cx);
     }
     fn count_updates_available(&self, cx: &App) -> usize {
-        self.table.read(cx).delegate().rows.iter()
+        self.table
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
             .filter(|r| matches!(r.status, ToolStatus::UpdateAvailable))
             .count()
     }
 
     /// 打开编辑表单（居中模态）。
-    fn open_edit_modal(&mut self, tool_idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_edit_modal(
+        &mut self,
+        tool_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_tool_idx = tool_idx;
         self.show_edit_modal = true;
+        // E-003: 每次打开自增动画序号，使进场动画重播。
+        self.edit_modal_seq = self.edit_modal_seq.wrapping_add(1);
 
         // 如果是编辑现有工具，预填表单
         if let Some(idx) = tool_idx {
             if let Some(tool) = self.config.tools.get(idx) {
-                self.edit_name_input.update(cx, |s, cx| {
-                    s.set_value(tool.name.clone(), window, cx)
-                });
+                self.edit_name_input
+                    .update(cx, |s, cx| s.set_value(tool.name.clone(), window, cx));
                 self.edit_dir_input.update(cx, |s, cx| {
                     s.set_value(tool.install_dir.to_string_lossy().to_string(), window, cx)
                 });
-                // TODO(gui-rewrite): 预填源类型和仓库URL
+
+                // 预填源类型和仓库URL
+                match &tool.source {
+                    crate::core::models::UpdateSource::GitHub { owner, repo } => {
+                        let url = format!("https://github.com/{}/{}", owner, repo);
+                        self.edit_repo_input
+                            .update(cx, |s, cx| s.set_value(url, window, cx));
+                    }
+                    crate::core::models::UpdateSource::Gitee { owner, repo } => {
+                        let url = format!("https://gitee.com/{}/{}", owner, repo);
+                        self.edit_repo_input
+                            .update(cx, |s, cx| s.set_value(url, window, cx));
+                    }
+                    crate::core::models::UpdateSource::GitLab { host, project } => {
+                        let url = format!("https://{}/{}", host, project);
+                        self.edit_repo_input
+                            .update(cx, |s, cx| s.set_value(url, window, cx));
+                    }
+                    crate::core::models::UpdateSource::Website { url, .. } => {
+                        self.edit_repo_input
+                            .update(cx, |s, cx| s.set_value(url.clone(), window, cx));
+                    }
+                    crate::core::models::UpdateSource::Manual => {
+                        self.edit_repo_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+
+                // 预填资源匹配规则
+                if let Some(pattern) = &tool.asset_pattern {
+                    self.edit_pattern_input
+                        .update(cx, |s, cx| s.set_value(pattern.clone(), window, cx));
+                } else {
+                    self.edit_pattern_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+
+                // 预填目标程序选择
+                self.edit_entry_selected = tool.entry.clone();
             }
         } else {
             // 添加新工具，清空表单
-            self.edit_name_input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.edit_dir_input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.edit_repo_input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.edit_pattern_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_name_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_dir_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_repo_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_pattern_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.edit_entry_selected = None;
         }
 
         cx.notify();
@@ -1457,7 +1933,135 @@ impl AppView {
         self.edit_tool_idx = None;
         self.edit_exe_expanded = false;
         self.edit_adv_expanded = false;
+        self.edit_entry_selected = None;
         cx.notify();
+    }
+
+    /// 自定义标题栏（对齐 my.html `.titlebar`：win-mark + 应用名 + 窗口控制三键）。
+    ///
+    /// 没用内置 `TitleBar`：它的 `WindowControls` 把每个控制键写死成 34×34 方块、
+    /// 无宽度旋钮，而 my.html 的 caption 键是 46px 宽。所以这里自绘——但**保留原生行为**：
+    /// 在 Windows 上给元素打 `window_control_area(...)` 标记后，命中区由系统接管（最小化/
+    /// 最大化/关闭由窗口管理器触发，无需 click handler，见内置组件注释）；拖拽区打
+    /// `WindowControlArea::Drag`。同时挂 click handler 兜底非 Windows 平台。
+    /// 三键图标走 `icons/window-*.svg`（已在 `assets.rs` 补齐，否则渲染空白）。
+    fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mark_bg = theme.secondary;
+        let mark_border = theme.table_row_border;
+        let muted = theme.muted_foreground;
+        let bar_bg = theme.title_bar;
+        let bar_border = theme.title_bar_border;
+        // 提前取出 owned 色值：`cx.theme()` 的引用会借住 cx，若被闭包捕获会与下面
+        // `key(..., cx)` 的可变借用冲突（E0502），故先拷成 Hsla 再丢开 theme。
+        let danger = theme.danger;
+        let danger_fg = theme.danger_foreground;
+        let secondary_hover = theme.secondary_hover;
+        let foreground = theme.foreground;
+        let is_maximized = window.is_maximized();
+
+        // 单个控制键：比内置 34px 略窄于 my.html 的 46px——取 42px 折中（用户要求“稍小一点”）。
+        let key = |id: &'static str,
+                   icon: &'static str,
+                   area: WindowControlArea,
+                   is_close: bool,
+                   cx: &mut Context<Self>| {
+            let hover_bg = if is_close { danger } else { secondary_hover };
+            let hover_fg = if is_close { danger_fg } else { foreground };
+            div()
+                .id(id)
+                .w(px(42.))
+                .h_full()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .text_color(muted)
+                .window_control_area(area)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .child(Icon::empty().path(icon).size(px(15.)))
+                .on_click(cx.listener(move |_this, _ev, window, _cx| {
+                    // 非 Windows 兜底；Windows 上原生命中区已处理（这里再调一次也无害）。
+                    match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => window.remove_window(),
+                        WindowControlArea::Drag => {}
+                    }
+                }))
+        };
+
+        h_flex()
+            .flex_shrink_0()
+            .h(px(34.))
+            .w_full()
+            .items_center()
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(bar_border)
+            // 左侧拖拽区：win-mark + 应用名；整条打 Drag 命中区，支持拖动 + 双击最大化。
+            .child(
+                h_flex()
+                    .id("titlebar-drag")
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(12.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_ev, window, _cx| window.zoom_window())
+                    .child(
+                        // win-mark：18×18 圆角小块，承载 box 图标（my.html `.win-mark`）。
+                        div()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(style::radius::SM))
+                            .bg(mark_bg)
+                            .border_1()
+                            .border_color(mark_border)
+                            .text_color(muted)
+                            .child(Icon::empty().path("icons/box.svg").size(px(12.))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("aForager"),
+                    ),
+            )
+            // 右侧三键：最小化 / 最大化（最大化时换还原图标）/ 关闭。
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(key(
+                        "win-min",
+                        "icons/window-minimize.svg",
+                        WindowControlArea::Min,
+                        false,
+                        cx,
+                    ))
+                    .child(key(
+                        "win-max",
+                        if is_maximized {
+                            "icons/window-restore.svg"
+                        } else {
+                            "icons/window-maximize.svg"
+                        },
+                        WindowControlArea::Max,
+                        false,
+                        cx,
+                    ))
+                    .child(key(
+                        "win-close",
+                        "icons/window-close.svg",
+                        WindowControlArea::Close,
+                        true,
+                        cx,
+                    )),
+            )
     }
 
     /// 左侧图标导航栏（窄竖栏：Logo 块 + 图标在上、文字在下的居中条目 + 滑动高亮）。
@@ -1507,7 +2111,12 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::empty().path("icons/logo.svg").size(px(26.)).text_color(logo_fg)),
+                    .child(
+                        Icon::empty()
+                            .path("icons/logo.svg")
+                            .size(px(26.))
+                            .text_color(logo_fg),
+                    ),
             )
             // 导航区：相对定位容器，pill 在底层，条目在其上。
             .child(
@@ -1554,365 +2163,430 @@ impl AppView {
             .text_color(fg)
             .when(active, |this| this.font_weight(FontWeight::MEDIUM))
             .when(!active, |this| this.hover(|h| h.bg(accent.opacity(0.25))))
-            // 图标（含可选角标）。
-            .child(
-                Badge::new()
-                    .count(badge_count)
-                    .child(Icon::empty().path(icon_path).size(px(24.)).text_color(fg)),
-            )
+            // 图标。
+            .child(Icon::empty().path(icon_path).size(px(24.)).text_color(fg))
             .child(div().text_size(px(12.)).child(label))
+            // 角标（外形随 `config.badge_style` 切换：sat 卫星浮标 / square 方形 / dot 圆点，
+            // 对齐 my.html `html[data-badge=...] .badge`）。navitem 已 relative()，角标 absolute
+            // 直接挂这里相对整格定位。白字浮在 info 蓝上、不随主题翻转，用 `gpui::white()`。
+            // dot 不显数字；sat/square 显数字。border 用 sidebar 底色模拟「切口」。
+            .when(badge_count > 0, |this| {
+                let style = self.config.badge_style.as_deref().unwrap_or("sat");
+                let (top, right, size, radius, show_num) = match style {
+                    "square" => (2., 5., 14., px(5.), true),
+                    "dot" => (5., 9., 9., px(9999.), false),
+                    _ => (2., 3., 16., px(9999.), true), // sat（默认）
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .right(px(right))
+                        .size(px(size))
+                        .rounded(radius)
+                        .bg(theme.info)
+                        .border_2()
+                        .border_color(theme.sidebar)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(style::font::BADGE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::white())
+                        .when(show_num, |b| {
+                            b.child(SharedString::from(badge_count.to_string()))
+                        }),
+                )
+            })
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.switch_page(page, cx);
             }))
     }
 
-    fn render_tools_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tools_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex()
             .size_full()
             // 工具栏：添加工具（切换内联面板）+ 批量操作。
             .child(
                 h_flex()
                     .gap_2()
-                    .p_2()
+                    .px(px(16.))
+                    .py(px(12.))
                     .items_center()
                     .child(
-                        Button::new("add-tool-modal")
+                        // my.html `.btn.primary`（py7/px13/13px）。自绘 btn 字号独立可控、
+                        // 不踩变体前景被 refine 覆盖的坑（详见 ui::btn 模块头注）。
+                        btn("add-tool-modal")
+                            .primary()
+                            .icon("icons/plus.svg")
                             .label("添加工具")
-                            .icon(Icon::empty().path("icons/plus.svg"))
-                            .primary()  // variant 应该在最后
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
                             .on_click(cx.listener(|this, _ev, window, cx| {
                                 this.open_edit_modal(None, window, cx)
                             })),
                     )
                     .child(
-                        Button::new("toggle-add-tool-inline")
-                            .ghost()
-                            .label(if self.show_add_tool { "收起内联表单" } else { "内联表单" })
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
-                            .on_click(cx.listener(|this, _ev, window, cx| this.toggle_add_tool(window, cx))),
-                    )
-                    .child(
-                        Button::new("check-all")
-                            .ghost()
-                            .icon(Icon::empty().path("icons/refresh.svg"))
+                        btn("check-all")
+                            .icon("icons/refresh.svg")
                             .label("全部检查")
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
-                            .on_click(cx.listener(|this, _ev, window, cx| this.check_all(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _ev, window, cx| this.check_all(window, cx)),
+                            ),
                     )
                     .child(
-                        Button::new("update-all")
-                            .ghost()
-                            .label("更新全部")
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
-                            .on_click(cx.listener(|this, _ev, window, cx| this.update_all(window, cx))),
+                        btn("update-all").label("更新全部").on_click(
+                            cx.listener(|this, _ev, window, cx| this.update_all(window, cx)),
+                        ),
                     )
                     // 右侧：明暗主题切换（图标随当前模式：暗→太阳，亮→月亮）。
                     .child(div().flex_1())
                     .child(
-                        Button::new("toggle-theme")
-                            .ghost()
-                            .icon(Icon::empty().path(if cx.theme().is_dark() {
-                                "icons/sun.svg"
-                            } else {
-                                "icons/moon.svg"
-                            }))
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
+                        // G-004: 主题切换改为 30x30 图标按钮
+                        div()
+                            .id("theme-toggle")
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded(px(8.))
-                            .on_click(cx.listener(|this, _ev, window, cx| this.toggle_theme(window, cx))),
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .child(
+                                Icon::empty()
+                                    .path(if cx.theme().is_dark() {
+                                        "icons/sun.svg"
+                                    } else {
+                                        "icons/moon.svg"
+                                    })
+                                    .size(px(16.)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| this.toggle_theme(window, cx)),
+                            ),
                     ),
             )
-            // 添加工具内联面板（展开 + 淡入）。
-            .when(self.show_add_tool, |this| {
-                this.child(collapsible(self.add_tool_seq, 320., self.render_add_tool_form(cx)))
-            })
-            .child(div().flex_1().child(
-                Table::new(&self.table)
-                    // TODO(gui-rewrite): Phase 5 - 表格调参
-                    // gpui-component 0.5.1 的 Table 没有 with_size/bordered 方法
-                    // 行高由 delegate 的 Size 控制，边框由主题控制
+            .child(div().flex_1().min_h_0().child(
+                // 路线 B：自绘 div 表格（替代 gpui-component `Table`），经 TableState 渲染
+                // 以保留行内动作的 `cx.listener` 接线。详见 tool_table::render_table。
+                self.table.update(cx, |t, cx| {
+                    t.delegate_mut().render_table(window, cx)
+                }),
             ))
     }
 
-    /// 「添加工具」内联表单：本地路径(锚点) + 更新地址(粘 URL→解析回填) + 可编辑源字段。
-    fn render_add_tool_form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let path_input_for_btn = self.tool_path_input.clone();
-        let muted = gpui::rgb(0x666666);
-        v_flex()
-            .gap_3()
-            .mx_2()
-            .mb_2()
-            .p_3()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            // 展示名
+    fn render_settings_page(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // V-001: 走主题 token，不再硬编码灰；说明=muted、空态=faint（第三级弱灰）。
+        let muted = cx.theme().muted_foreground;
+        let faint = style::faint(cx.theme());
+        // my.html `.page`：padding 18/22/24 + 纵向滚动；`.page-title` 23/600；`.page-sub` 12.5 muted。
+        page_shell()
+            .child(page_title("设置"))
+            .child(page_sub(
+                "应用级偏好；与「库」「工具页右上角主题键」分工。",
+                muted,
+            ))
+            // 下载镜像 section（sec-h 16/600 + sec-d 12 muted + 输入框）。
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child("名称"))
-                    .child(Input::new(&self.tool_name_input)),
+                page_section()
+                    .child(sec_h("下载镜像"))
+                    .child(sec_d(
+                        "填写镜像前缀（如 https://ghproxy.com/），留空直接从 GitHub 下载。",
+                        muted,
+                    ))
+                    .child(div().w(px(380.)).child(Input::new(&self.mirror_input))),
             )
-            // 本地路径 + 浏览（锚点）
+            // 默认安装目录 section（280px 选择器；无目录时 faint 空态）。
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child("本地路径"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.tool_path_input)))
-                            .child(
-                                Button::new("browse-tool-dir").label("浏览…").on_click(
-                                    move |_ev, window, cx| {
-                                        pick_dir_into(&path_input_for_btn, window, cx);
-                                    },
-                                ),
-                            ),
-                    ),
-            )
-            // 更新地址 + 解析
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child("更新地址"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.tool_url_input)))
-                            .child(
-                                Button::new("parse-url").label("解析").on_click(
-                                    cx.listener(|this, _ev, window, cx| this.parse_tool_url(window, cx)),
-                                ),
-                            ),
-                    ),
-            )
-            // 解析后回填、可编辑：源类型 + owner/repo
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .w(px(120.))
-                            .child(div().text_sm().child("源类型"))
-                            .child(Select::new(&self.source_kind_select).placeholder("源类型")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .child(div().text_sm().text_color(muted).child("owner"))
-                            .child(Input::new(&self.tool_owner_input)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .child(div().text_sm().text_color(muted).child("repo / project"))
-                            .child(Input::new(&self.tool_repo_input)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("add")
-                            .primary()
-                            .label("添加")
-                            .on_click(cx.listener(|this, _ev, window, cx| this.add_tool(window, cx))),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_settings_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_4()
-            .child(div().text_2xl().child("设置"))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_base().child("下载镜像"))
-                    .child(div().text_sm().text_color(gpui::rgb(0x666666)).child("填写镜像前缀（如 https://ghproxy.com/），留空直接从 GitHub 下载"))
-                    .child(Input::new(&self.mirror_input))
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_base().child("默认安装目录"))
-                    .child(div().text_sm().text_color(gpui::rgb(0x666666)).child("从「库」里选择，作为添加新工具时的默认解压目录"))
+                page_section()
+                    .child(sec_h("默认安装目录"))
+                    .child(sec_d(
+                        "从「库」里选择，作为添加新工具时的默认解压目录。",
+                        muted,
+                    ))
                     .child(if self.config.install_dirs.is_empty() {
                         div()
                             .text_sm()
-                            .text_color(gpui::rgb(0x999999))
+                            .text_color(faint)
                             .child("（暂无目录，请先到「库」页面添加）")
                             .into_any_element()
                     } else {
                         div()
                             .w(px(280.))
-                            .child(Select::new(&self.default_dir_select).placeholder("选择默认目录"))
+                            .child(
+                                Select::new(&self.default_dir_select).placeholder("选择默认目录"),
+                            )
                             .into_any_element()
-                    })
+                    }),
             )
+            // 时区 section（280px 选择器；my.html `.set-select`）。
             .child(
-                h_flex()
-                    .gap_2()
+                page_section()
+                    .child(sec_h("时区"))
+                    .child(sec_d(
+                        "「探测时间」等绝对时间按此时区显示；只影响展示，不影响检查逻辑。默认跟随系统。",
+                        muted,
+                    ))
                     .child(
-                        Button::new("save-settings")
-                            .primary()
-                            .label("保存设置")
-                            .on_click(cx.listener(|this, _ev, window, cx| this.save_settings(window, cx)))
-                    )
+                        div()
+                            .w(px(280.))
+                            .child(Select::new(&self.timezone_select).placeholder("选择时区")),
+                    ),
             )
+            // 侧栏角标样式 section（esrc 段控，点击即时切换并持久化）。
             .child(
-                v_flex()
-                    .gap_2()
-                    .mt_4()
-                    .child(div().text_sm().text_color(gpui::rgb(0x999999)).child("注：自动检查功能暂未实现（主题切换在工具页右上角）"))
+                page_section()
+                    .child(sec_h("侧栏角标样式"))
+                    .child(sec_d(
+                        "「工具」导航上「有几个可更新」的角标外形：卫星浮标显示数量、最显眼；方形角标呼应图标几何；圆点只提示有无、最克制。",
+                        muted,
+                    ))
+                    .child(self.badge_seg(cx)),
             )
+            // 保存按钮。
+            .child(
+                page_section().child(
+                    h_flex().gap_2().child(
+                        btn("save-settings")
+                            .primary()
+                            .icon("icons/save.svg")
+                            .label("保存设置")
+                            .on_click(
+                                cx.listener(|this, _ev, window, cx| this.save_settings(window, cx)),
+                            ),
+                    ),
+                ),
+            )
+            // 底部 page-note（faint 11.5）：auto_check 是已定义未实现的占位，主题切换另在工具页。
+            .child(page_note(
+                "注：自动检查功能暂未实现；主题切换在工具页右上角。",
+                faint,
+            ))
     }
 
-    fn render_library_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = gpui::rgb(0x666666);
+    fn render_library_page(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let faint = style::faint(theme);
+        let border = theme.border;
+        let row_border = theme.table_row_border;
+        let hover_bg = theme.table_hover;
+        let ico_bg = theme.secondary;
 
-        // 已有目录列表（每行：名称 + 路径 +（描述）+ 删除）。
-        let mut list = v_flex().gap_1();
-        if self.config.install_dirs.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(gpui::rgb(0x999999))
-                    .child("还没有目录，点上面「添加目录」建一个吧。"),
-            );
+        // 目录列表区：对齐 my.html `.dirlist`——外层 1px 框 + r-lg 圆角 + overflow hidden；
+        // 每行 `.dirrow`（首行无上边框，其余 border-top 分隔，hover 底）。空态用虚线框占位。
+        let body: AnyElement = if self.config.install_dirs.is_empty() {
+            // `.dir-empty`：虚线框 + 居中 faint 文案。
+            div()
+                .py(px(34.))
+                .px(px(20.))
+                .rounded(px(style::radius::LG))
+                .border_1()
+                .border_dashed()
+                .border_color(border)
+                .text_center()
+                .text_color(faint)
+                .child("还没有目录，点右上「添加目录」建一个吧。")
+                .into_any_element()
         } else {
+            let mut list = v_flex()
+                .rounded(px(style::radius::LG))
+                .border_1()
+                .border_color(border)
+                .overflow_hidden();
             for (ix, d) in self.config.install_dirs.iter().enumerate() {
                 let name = SharedString::from(d.name.clone());
                 let path = SharedString::from(d.path.to_string_lossy().to_string());
                 let desc = d.description.clone();
-                list = list.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .py_1p5()
-                        .child(div().w(px(140.)).flex_shrink_0().child(name))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap_0p5()
-                                .child(div().text_sm().text_color(muted).child(path))
-                                .when(!desc.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(gpui::rgb(0x999999))
-                                            .child(SharedString::from(desc)),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new(("del-dir", ix)).label("删除").on_click(
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.remove_library_dir(ix, window, cx)
-                                }),
-                            ),
-                        ),
+                // `.dirrow`：gap 14、padding 12/15、items center；非首行加 border-top。
+                let mut dbody = v_flex().flex_1().min_w_0().child(
+                    // `.dpath`：mono 12 muted，省略号（单行不换行）。
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(path),
                 );
+                if !desc.is_empty() {
+                    // `.ddesc`：11 faint，间距 2。
+                    dbody = dbody.child(
+                        div()
+                            .mt(px(2.))
+                            .text_size(px(11.))
+                            .text_color(faint)
+                            .child(SharedString::from(desc)),
+                    );
+                }
+                let row = h_flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .py(px(12.))
+                    .px(px(15.))
+                    .when(ix > 0, |r| r.border_t_1().border_color(row_border))
+                    .hover(move |s| s.bg(hover_bg))
+                    // `.dname`：140px 固定 + dico 文件夹图标块（26×26 r-sm secondary 底 + 1px row-border）+ 名称 13/600。
+                    .child(
+                        h_flex()
+                            .w(px(140.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                div()
+                                    .size(px(26.))
+                                    .flex_shrink_0()
+                                    .rounded(px(style::radius::SM))
+                                    .bg(ico_bg)
+                                    .border_1()
+                                    .border_color(row_border)
+                                    .text_color(muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::empty().path("icons/folder.svg").size(px(16.))),
+                            )
+                            .child(name),
+                    )
+                    .child(dbody)
+                    // `.dacts`：删除按钮（ghost sm）。
+                    .child(btn(("del-dir", ix)).ghost().sm().label("删除").on_click(
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.remove_library_dir(ix, window, cx)
+                        }),
+                    ));
+                list = list.child(row);
             }
-        }
+            list.into_any_element()
+        };
 
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_4()
+        // `.page-head`：标题/副标题在左，spacer，添加目录按钮在右。
+        page_shell()
             .child(
                 h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_2xl().child("目录库"))
+                    .items_start()
+                    .gap(px(12.))
+                    .mb(px(18.))
                     .child(
-                        Button::new("add-dir")
-                            .primary()
-                            .label("添加目录")
-                            .on_click(cx.listener(|this, _ev, window, cx| {
+                        v_flex()
+                            .child(page_title("目录库"))
+                            // page-head 内副标题去掉底距（my.html line 635 `margin-bottom:0`），
+                            // 否则共享 page_sub 的 mb18 会把 page-head 撑高。
+                            .child(
+                                page_sub(
+                                    "定义多组命名安装目录；添加工具、设置默认目录时可直接选择。",
+                                    muted,
+                                )
+                                .mb_0(),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        btn("add-dir").primary().icon("icons/plus.svg").label("添加目录").on_click(
+                            cx.listener(|this, _ev, window, cx| {
                                 this.open_add_dir_dialog(window, cx)
-                            })),
+                            }),
+                        ),
                     ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("定义多组命名安装目录；添加工具、设置默认目录时可直接选择。"),
-            )
-            .child(list)
+            .child(body)
+            // `.page-note`：faint 11.5，说明删除目录不影响已添加工具。
+            .child(page_note(
+                "删除目录不影响已添加的工具（工具各自记录自己的安装目录）；这里只是给新工具 / 默认目录提供命名选项。",
+                faint,
+            ))
     }
 
-    fn render_about_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = gpui::rgb(0x666666);
+    fn render_about_page(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
         // 平台信息（首次缺失已自动探测；此处展示 + 提供重新探测）。
         let p = self.config.platform.clone();
         let platform_rows = {
-            let os = p.as_ref().map(|p| p.os_display.clone())
+            let os = p
+                .as_ref()
+                .map(|p| p.os_display.clone())
                 .filter(|s| !s.is_empty())
                 .or_else(|| p.as_ref().map(|p| p.os.clone()))
                 .unwrap_or_else(|| "—".into());
-            let arch = p.as_ref().map(|p| p.arch.clone()).unwrap_or_else(|| "—".into());
+            let arch = p
+                .as_ref()
+                .map(|p| p.arch.clone())
+                .unwrap_or_else(|| "—".into());
             let level = p
                 .as_ref()
                 .and_then(|p| p.amd64_level)
                 .map(|l| format!("v{l}"))
                 .unwrap_or_else(|| "—".into());
-            DescriptionList::new()
-                .child(DescriptionItem::new("系统").value(os))
-                .child(DescriptionItem::new("架构").value(arch))
-                .child(DescriptionItem::new("微架构").value(level))
+            // my.html `.dl{max-width:560px}`：描述表锁 560 宽，不随页面拉满。
+            div().max_w(px(560.)).child(
+                DescriptionList::new()
+                    .columns(1)
+                    .label_width(px(96.))
+                    .child(DescriptionItem::new("系统").value(os))
+                    .child(DescriptionItem::new("架构").value(arch))
+                    .child(DescriptionItem::new("微架构").value(level)),
+            )
         };
 
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_4()
-            .child(div().text_2xl().child("关于 aForager"))
+        // 依赖致谢条目（mono 包名 + muted 描述），对齐 my.html `.credit`（cn min 118 / cd 12.5）。
+        let credits = [
+            ("gpui", "GPU 加速的 UI 框架"),
+            ("gpui-component", "UI 组件库"),
+            ("ureq", "HTTP 客户端"),
+            ("serde", "序列化框架"),
+            ("smol", "异步运行时"),
+        ];
+
+        // my.html `.page`：title 23/600 + about-tag 13 muted（最大宽 620）。
+        page_shell()
+            .child(page_title("关于 aForager"))
             .child(
                 div()
-                    .text_base()
-                    .child("一个用于管理无自动更新功能的小工具的 GUI 应用。")
-            )
-            // 平台信息卡片
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_lg().child("平台信息"))
+                    .mb(px(22.))
+                    .max_w(px(620.))
+                    .text_size(px(13.))
+                    .text_color(muted)
+                    .line_height(relative(1.6))
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("首次运行已自动探测；更换硬件/系统后可手动重新探测。"),
-                    )
+                        "一个用于管理无自动更新功能的小工具的 GUI 应用。检测最新 release → \
+                         下载平台匹配的资源 → 解压到目标目录。",
+                    ),
+            )
+            // 平台信息 section（sec-h + sec-d + 描述表 + 重新探测）。
+            .child(
+                page_section()
+                    .child(sec_h("平台信息"))
+                    .child(sec_d(
+                        "首次运行已自动探测；更换硬件 / 系统后可手动重新探测。",
+                        muted,
+                    ))
                     .child(platform_rows)
                     .child(
-                        h_flex().child(
-                            Button::new("redetect-platform")
+                        div().mt(px(12.)).child(
+                            btn("redetect-platform")
+                                .icon("icons/rotate.svg")
                                 .label("重新探测")
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.redetect_platform(cx)
@@ -1920,37 +2594,132 @@ impl AppView {
                         ),
                     ),
             )
+            // 版本信息 section（补 my.html 缺失的独立标题 + 描述表）。
             .child(
-                DescriptionList::new()
-                    .child(
-                        DescriptionItem::new("版本")
-                            .value(env!("CARGO_PKG_VERSION"))
-                    )
-                    .child(
-                        DescriptionItem::new("仓库")
-                            .value(
-                                Link::new("repo-link")
-                                    .href("https://github.com/yourusername/aForager")
-                                    .child("GitHub")
-                                    .into_any_element()
+                page_section().child(sec_h("版本信息")).child(
+                    // `.dl{max-width:560px}`：描述表上限 560px，别铺满整页。
+                    div().max_w(px(560.)).child(
+                        DescriptionList::new()
+                            .columns(1)
+                            .label_width(px(96.))
+                            .child(DescriptionItem::new("版本").value(env!("CARGO_PKG_VERSION")))
+                            .child(
+                                DescriptionItem::new("仓库").value(
+                                    Link::new("repo-link")
+                                        .href("https://github.com/yourusername/aForager")
+                                        .child("GitHub")
+                                        .into_any_element(),
+                                ),
                             )
-                    )
-                    .child(
-                        DescriptionItem::new("技术栈")
-                            .value("Rust • gpui 0.2.2 • gpui-component 0.5.1")
-                    )
+                            .child(
+                                DescriptionItem::new("技术栈")
+                                    .value("Rust • gpui 0.2.2 • gpui-component 0.5.1"),
+                            ),
+                    ),
+                ),
             )
+            // 依赖致谢 section（`.credits`/`.credit` 双列：mono 包名 + muted 描述）。
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_lg().child("依赖致谢"))
-                    .child(div().text_sm().child("• gpui - GPU 加速的 UI 框架"))
-                    .child(div().text_sm().child("• gpui-component - UI 组件库"))
-                    .child(div().text_sm().child("• ureq - HTTP 客户端"))
-                    .child(div().text_sm().child("• serde - 序列化框架"))
-                    .child(div().text_sm().child("• smol - 异步运行时"))
+                page_section()
+                    .child(sec_h("依赖致谢"))
+                    .child(credits.into_iter().fold(
+                        v_flex().gap(px(7.)).mt(px(2.)),
+                        |list, (name, desc)| {
+                            list.child(
+                                h_flex()
+                                    .items_baseline()
+                                    .gap(px(9.))
+                                    .child(
+                                        div()
+                                            .min_w(px(118.))
+                                            .flex_shrink_0()
+                                            .font_family("monospace")
+                                            .text_size(px(13.))
+                                            .text_color(fg)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(muted)
+                                            .child(desc),
+                                    ),
+                            )
+                        },
+                    )),
             )
     }
+}
+
+// ============================================================================
+// 整页内容（库 / 设置 / 关于）的版式 helper —— 把 my.html `.page` / `.page-title` /
+// `.page-sub` / `.sec` / `.sec-h` / `.sec-d` / `.page-note` 钉成一套可复用写法，
+// 三页统一从这里取，避免各页即兴写字号/间距导致漂移。
+// ============================================================================
+
+/// `.page`：纵向滚动的整页外壳，padding 18/22/24（上/左右/下）。
+fn page_shell() -> gpui::Stateful<Div> {
+    v_flex()
+        .id("page-shell")
+        .size_full()
+        .min_h_0()
+        .pt(px(18.))
+        .px(px(22.))
+        .pb(px(24.))
+        .overflow_y_scroll()
+}
+
+/// `.sec`：整页内的一个区块，块间下边距 24。
+fn page_section() -> Div {
+    v_flex().mb(px(24.))
+}
+
+/// `.page-title`：23px / 600 / letter-spacing -.02em。
+fn page_title(text: &'static str) -> Div {
+    div()
+        .mb(px(4.))
+        .text_size(px(style::font::PAGE_TITLE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// `.page-sub`：12.5px muted，行高 1.55，下边距 18。
+fn page_sub(text: &'static str, muted: gpui::Hsla) -> Div {
+    div()
+        .mb(px(18.))
+        .text_size(px(12.5))
+        .text_color(muted)
+        .line_height(relative(1.55))
+        .child(text)
+}
+
+/// `.sec-h`：16px / 600 / letter-spacing -.01em，下边距 4。
+fn sec_h(text: &'static str) -> Div {
+    div()
+        .mb(px(4.))
+        .text_size(px(style::font::SEC_H))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// `.sec-d`：12px muted，行高 1.5，下边距 10。
+fn sec_d(text: &'static str, muted: gpui::Hsla) -> Div {
+    div()
+        .mb(px(10.))
+        .text_size(px(12.))
+        .text_color(muted)
+        .line_height(relative(1.5))
+        .child(text)
+}
+
+/// `.page-note`：11.5px faint，行高 1.5，上边距 18（页尾说明 / 占位提示）。
+fn page_note(text: &'static str, faint: gpui::Hsla) -> Div {
+    div()
+        .mt(px(18.))
+        .text_size(px(11.5))
+        .text_color(faint)
+        .line_height(relative(1.5))
+        .child(text)
 }
 
 /// 内联展开面板：把 `content` 包进一个会「展开 + 淡入」的容器。
@@ -1990,8 +2759,12 @@ fn pick_dir_into(input: &Entity<InputState>, window: &mut Window, cx: &mut App) 
     window
         .spawn(cx, async move |cx| {
             // 取消或出错 → 直接返回，不动输入框。
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
             let value = path.to_string_lossy().to_string();
             let _ = cx.update(|window, cx| {
                 input.update(cx, |st, cx| st.set_value(value, window, cx));
@@ -2000,31 +2773,191 @@ fn pick_dir_into(input: &Entity<InputState>, window: &mut Window, cx: &mut App) 
         .detach();
 }
 
+fn format_asset_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_asset_preview(
+    preview: AssetPreview,
+    radius: Pixels,
+    success: Hsla,
+    info: Hsla,
+    danger: Hsla,
+) -> impl IntoElement {
+    let (message, color, icon) = match preview {
+        AssetPreview::Good(message) => (message, success, "icons/check.svg"),
+        AssetPreview::Neutral(message) => (message, info, "icons/info.svg"),
+        AssetPreview::Bad(message) => (message, danger, "icons/alert-circle.svg"),
+    };
+    let tint = style::soft_tint(color);
+    div()
+        .p_2()
+        .rounded(radius)
+        .bg(tint.bg)
+        .border_1()
+        .border_color(tint.border)
+        .text_xs()
+        .text_color(tint.fg)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Icon::empty()
+                        .path(icon)
+                        .size(px(style::dims::ICON_XS))
+                        .text_color(tint.fg),
+                )
+                .child(message),
+        )
+}
+
+impl AppView {
+    /// C-001：在 app 根层叠出自绘右键菜单。包含一个全屏「外点关闭」捕获层 + 按光标定位的菜单。
+    ///
+    /// 菜单本体由 `ToolTableDelegate::render_ctx_menu` 生成（带行内动作接线），这里只负责
+    /// 定位与外点关闭。坐标用菜单记录的窗口坐标（行 `on_mouse_down` 时 `ev.position`）。
+    /// 返回 `Option`（是迭代器，配 `.children` 用）：无打开的菜单 → None → 不叠任何层。
+    fn render_ctx_menu_overlay(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // 取坐标 + 让 delegate 渲染菜单本体。任一为空 → 不叠层。
+        let (x, y) = self
+            .table
+            .read(cx)
+            .delegate()
+            .ctx_menu
+            .map(|m| (m.x, m.y))?;
+        let menu = self
+            .table
+            .update(cx, |t, cx| t.delegate_mut().render_ctx_menu(cx))?;
+
+        Some(
+            // 全屏捕获层：左键/右键点空白处 → 关菜单。
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.table
+                            .update(cx, |t, cx| t.delegate_mut().close_ctx_menu(cx));
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.table
+                            .update(cx, |t, cx| t.delegate_mut().close_ctx_menu(cx));
+                    }),
+                )
+                // 菜单按光标处绝对定位（吞掉自身 mouse_down，避免冒泡到捕获层立即关闭）。
+                // ctxin 进场：淡入 + 轻微上移收敛（对齐 my.html `@keyframes ctxin` .12s；
+                // gpui 不暴露元素级 scale，故省去 scale(.97)，只做 opacity + translateY(-4px→0)）。
+                // 动画 id 含坐标——每次在新位置打开即重播（光标位置变化触发新 ElementId）。
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                        .child(menu)
+                        .with_animation(
+                            ("ctxmenu-in", ((x.to_bits() as usize) << 32) | y.to_bits() as usize),
+                            Animation::new(Duration::from_millis(120))
+                                .with_easing(ease_out_quint()),
+                            move |this, delta| {
+                                this.opacity(delta).top(px(y + (1.0 - delta) * -4.0))
+                            },
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = h_flex()
+        // 检查是否有待处理的编辑请求（来自右键菜单）
+        // 先检查自己的字段，再检查 table delegate 的字段
+        if self.pending_edit_idx.is_some() {
+            let idx = self.pending_edit_idx.take();
+            self.open_edit_modal(idx, window, cx);
+        } else {
+            // 检查 table delegate 是否有待处理的编辑请求
+            let table_edit_idx = self
+                .table
+                .update(cx, |t, _cx| t.delegate_mut().pending_edit_idx.take());
+            if let Some(idx) = table_edit_idx {
+                self.open_edit_modal(Some(idx), window, cx);
+            }
+        }
+
+        // 标题栏在最上，下方是「侧栏 + 当前页」主体；整体竖向铺满窗口。
+        let body = h_flex().flex_1().min_h_0().child(self.render_sidebar(cx)).child(
+            v_flex()
+                .flex_1()
+                .size_full()
+                .child(match self.current_page {
+                    Page::Tools => self.render_tools_page(window, cx).into_any_element(),
+                    Page::Library => self.render_library_page(window, cx).into_any_element(),
+                    Page::Settings => self.render_settings_page(window, cx).into_any_element(),
+                    Page::About => self.render_about_page(window, cx).into_any_element(),
+                }),
+        );
+        let content = v_flex()
             .size_full()
-            .child(self.render_sidebar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .size_full()
-                    .child(match self.current_page {
-                        Page::Tools => self.render_tools_page(window, cx).into_any_element(),
-                        Page::Library => self.render_library_page(window, cx).into_any_element(),
-                        Page::Settings => self.render_settings_page(window, cx).into_any_element(),
-                        Page::About => self.render_about_page(window, cx).into_any_element(),
-                    })
-            );
+            .child(self.render_title_bar(window, cx))
+            .child(body);
+
+        // 列宽拖拽中：根层接 mouse_move 改宽、mouse_up 收尾（grip 之外的轨迹也能接住）。
+        // 仅在拖拽时挂这两个 handler，空闲时不付每帧开销。状态住在 table delegate 里，
+        // 故经 `self.table.update` 转发。
+        let dragging_col = self.table.read(cx).delegate().dragging_col.is_some();
 
         // gpui-component 0.5.1 的 `Root::render` 只画子视图，**不会**自动画对话框/通知/抽屉层；
         // 必须由根视图把这些层叠上去，否则 `open_dialog` / `push_notification` 全是空响应。
         div()
             .size_full()
+            .when(dragging_col, |root| {
+                root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    let x = f32::from(ev.position.x);
+                    let changed = this
+                        .table
+                        .update(cx, |t, _cx| t.delegate_mut().drag_col_to(x));
+                    if changed {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        let was = this.table.update(cx, |t, _cx| t.delegate_mut().end_col_drag());
+                        if was {
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
             .child(content)
             .when(self.show_edit_modal, |root| {
                 root.child(self.render_edit_modal(window, cx))
             })
+            .children(self.render_ctx_menu_overlay(window, cx))
             .children(Root::render_notification_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
     }

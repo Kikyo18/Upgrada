@@ -54,10 +54,11 @@ fn os_display(info: &os_info::Info) -> String {
     };
 
     // Windows：在主名后补功能更新代号（24H2）。
-    if let Some(dv) = windows_display_version() {
-        if !dv.is_empty() && !base.contains(&dv) {
-            base = format!("{base} {dv}");
-        }
+    if let Some(dv) = windows_display_version()
+        && !dv.is_empty()
+        && !base.contains(&dv)
+    {
+        base = format!("{base} {dv}");
     }
 
     let s = match build {
@@ -88,6 +89,62 @@ fn windows_display_version() -> Option<String> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// 系统当前 UTC 偏移（分钟，东正西负；如中国标准时区返回 +480）。
+///
+/// Windows 走 Win32 `GetTimeZoneInformation`：UTC = 本地 + Bias（分钟），故偏移为
+/// `-(Bias + 当前生效的 Standard/Daylight Bias)`。返回值 2 表示当前处于夏令时，取
+/// DaylightBias；其余取 StandardBias。非 Windows 暂回落 0（UTC）——「跟随系统」在该平台等同 UTC。
+pub fn system_utc_offset_minutes() -> i32 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            _w: [u16; 8],
+        }
+        #[repr(C)]
+        struct TimeZoneInformation {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTime,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTime,
+            daylight_bias: i32,
+        }
+        // kernel32 在 msvc 目标默认链接，直接声明即可。
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(lp: *mut TimeZoneInformation) -> u32;
+        }
+        const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+        const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+        // SAFETY: 传入合法可写指针，结构体布局按 Win32 TIME_ZONE_INFORMATION #[repr(C)] 对齐。
+        let mut tz = TimeZoneInformation {
+            bias: 0,
+            standard_name: [0; 32],
+            standard_date: SystemTime { _w: [0; 8] },
+            standard_bias: 0,
+            daylight_name: [0; 32],
+            daylight_date: SystemTime { _w: [0; 8] },
+            daylight_bias: 0,
+        };
+        let rc = unsafe { GetTimeZoneInformation(&mut tz) };
+        if rc == TIME_ZONE_ID_INVALID {
+            return 0;
+        }
+        let extra = if rc == TIME_ZONE_ID_DAYLIGHT {
+            tz.daylight_bias
+        } else {
+            tz.standard_bias
+        };
+        -(tz.bias + extra)
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 

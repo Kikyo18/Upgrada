@@ -54,6 +54,17 @@ pub fn parse_source_url(input: &str) -> Option<UpdateSource> {
     let no_scheme = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
     let trimmed = no_scheme.trim_end_matches('/');
 
+    // 允许用户直接粘贴 owner/repo；当前只把这种短写解释为 GitHub。
+    if !s.contains("://") && !trimmed.contains('.') {
+        let segs: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+        if segs.len() == 2 {
+            return Some(UpdateSource::GitHub {
+                owner: segs[0].to_string(),
+                repo: segs[1].trim_end_matches(".git").to_string(),
+            });
+        }
+    }
+
     let mut parts = trimmed.splitn(2, '/');
     let host = parts.next()?.to_lowercase();
     let path = parts.next().unwrap_or("");
@@ -109,6 +120,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_github_owner_repo_shorthand() {
+        let s = parse_source_url("BurntSushi/ripgrep").unwrap();
+        assert_eq!(
+            s,
+            UpdateSource::GitHub {
+                owner: "BurntSushi".into(),
+                repo: "ripgrep".into()
+            }
+        );
+    }
+
+    #[test]
     fn strips_git_suffix_and_extra_path() {
         let s = parse_source_url("https://github.com/sharkdp/fd.git/releases").unwrap();
         assert_eq!(
@@ -124,7 +147,10 @@ mod tests {
     fn parses_gitee_and_gitlab() {
         assert_eq!(
             parse_source_url("https://gitee.com/foo/bar").unwrap(),
-            UpdateSource::Gitee { owner: "foo".into(), repo: "bar".into() }
+            UpdateSource::Gitee {
+                owner: "foo".into(),
+                repo: "bar".into()
+            }
         );
         assert!(matches!(
             parse_source_url("https://gitlab.com/group/sub/proj").unwrap(),
@@ -141,13 +167,21 @@ mod tests {
     #[test]
     fn unimplemented_sources_error() {
         assert!(fetch_latest(&UpdateSource::Manual).is_err());
-        assert!(fetch_latest(&UpdateSource::Gitee { owner: "a".into(), repo: "b".into() }).is_err());
+        assert!(
+            fetch_latest(&UpdateSource::Gitee {
+                owner: "a".into(),
+                repo: "b".into()
+            })
+            .is_err()
+        );
         // list_releases 与 fetch_latest 同构：非 GitHub 源同样返回错误。
         assert!(list_releases(&UpdateSource::Manual).is_err());
-        assert!(list_releases(&UpdateSource::GitLab {
-            host: "gitlab.com".into(),
-            project: "g/p".into()
-        })
-        .is_err());
+        assert!(
+            list_releases(&UpdateSource::GitLab {
+                host: "gitlab.com".into(),
+                project: "g/p".into()
+            })
+            .is_err()
+        );
     }
 }

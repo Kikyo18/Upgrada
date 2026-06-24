@@ -41,8 +41,8 @@ pub fn download_with_progress(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).ok();
     }
-    let mut file = fs::File::create(dest)
-        .with_context(|| format!("创建下载文件失败：{}", dest.display()))?;
+    let mut file =
+        fs::File::create(dest).with_context(|| format!("创建下载文件失败：{}", dest.display()))?;
 
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 64 * 1024];

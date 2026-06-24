@@ -81,6 +81,21 @@ pub struct ExeCandidate {
     pub size: Option<String>,
 }
 
+impl ExeCandidate {
+    /// 唯一定位键：子路径 + 文件名（顶层目录退化为纯文件名）。
+    ///
+    /// `entry` 只存文件名时无法区分不同子目录里的同名 exe（D-004）。改用本键作为
+    /// `entry` 的值即可唯一指向具体候选；匹配端仍保留对纯文件名的回退以兼容旧配置。
+    pub fn rel_key(&self) -> String {
+        let sub = self.sub_path.trim().trim_end_matches(['/', '\\']);
+        if sub.is_empty() || sub == "顶层目录" {
+            self.name.clone()
+        } else {
+            format!("{sub}/{}", self.name)
+        }
+    }
+}
+
 /// 本地版本探测方式。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProbeMethod {
@@ -131,18 +146,53 @@ pub struct TrackedTool {
     /// 目录扫描得到的候选可执行文件（单个 / 多个 / 空）。
     #[serde(default)]
     pub exes: Vec<ExeCandidate>,
-    /// 选定的目标程序文件名（用于版本探测）。
+    /// 选定的目标程序（用于版本探测）。新写入用 `ExeCandidate::rel_key()`（子路径+文件名），
+    /// 旧配置可能只存文件名——匹配端两者都兼容（见 `selected_exe`）。
     #[serde(default)]
     pub entry: Option<String>,
     /// 本地版本探测结果（首次添加时探测，之后手动刷新）。
     #[serde(default)]
     pub probe: Option<ProbeResult>,
+    /// 用户「忽略此版本」记录的 release tag；命中时检查不再提示该版本为新版本。
+    #[serde(default)]
+    pub ignored_tag: Option<String>,
 }
 
 impl TrackedTool {
     /// 列表里的展示名。
     pub fn display_name(&self) -> String {
         self.name.clone()
+    }
+
+    /// 表格/卡片「当前版本」展示值：优先 release tag，缺失时回退本地探测版本。
+    ///
+    /// 本地探测只写 `current_version`（探到的是版本号而非确切 tag），不写 `current_tag`；
+    /// 若仅按 `current_tag` 展示，探测成功后主行仍是「—」，与探测块不一致（D-001）。
+    pub fn display_version(&self) -> Option<String> {
+        self.current_tag
+            .clone()
+            .or_else(|| self.current_version.clone())
+    }
+
+    /// 在候选 exe 中按 `entry` 定位选中项。
+    ///
+    /// 先按唯一键（子路径+文件名）匹配；未命中再回退到纯文件名匹配（兼容旧配置）。
+    /// `entry` 为空且只有一个候选时直接返回该候选。
+    pub fn selected_exe(&self) -> Option<&ExeCandidate> {
+        match self.entry.as_deref() {
+            Some(entry) => self
+                .exes
+                .iter()
+                .find(|e| e.rel_key() == entry)
+                .or_else(|| self.exes.iter().find(|e| e.name == entry)),
+            None => {
+                if self.exes.len() == 1 {
+                    self.exes.first()
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -204,6 +254,14 @@ pub struct AppConfig {
     /// 自动检查频率："never"/"startup"/"hourly"/"daily"，None 时不自动检查。
     #[serde(default)]
     pub auto_check: Option<String>,
+    /// 展示时区偏移（分钟，东正西负，如 UTC+8 = 480）。None = 跟随系统。
+    /// 仅影响「探测时间戳」等绝对时间的展示，不影响检查/相对时间逻辑。
+    #[serde(default)]
+    pub timezone: Option<i32>,
+    /// 侧栏「工具」角标外形："sat"（卫星浮标，默认）/ "square"（方形）/ "dot"（圆点）。
+    /// None 视为默认 "sat"。
+    #[serde(default)]
+    pub badge_style: Option<String>,
 }
 
 /// GitHub API：单个 release 的信息（仅取所需字段）。
@@ -242,19 +300,103 @@ pub struct AssetInfo {
 mod tests {
     use super::*;
 
+    fn tool_with(exes: Vec<ExeCandidate>, entry: Option<String>) -> TrackedTool {
+        TrackedTool {
+            name: "demo".into(),
+            install_dir: PathBuf::from("C:/tools/demo"),
+            source: UpdateSource::Manual,
+            asset_pattern: None,
+            current_tag: None,
+            current_version: None,
+            last_checked: None,
+            exes,
+            entry,
+            probe: None,
+            ignored_tag: None,
+        }
+    }
+
+    fn exe(name: &str, sub: &str) -> ExeCandidate {
+        ExeCandidate {
+            name: name.into(),
+            sub_path: sub.into(),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn rel_key_distinguishes_same_name_in_different_dirs() {
+        assert_eq!(exe("tool.exe", "顶层目录").rel_key(), "tool.exe");
+        assert_eq!(exe("tool.exe", "bin/").rel_key(), "bin/tool.exe");
+        // 同名不同目录的两个候选键不同（D-004）。
+        assert_ne!(
+            exe("tool.exe", "bin/").rel_key(),
+            exe("tool.exe", "extra/").rel_key()
+        );
+    }
+
+    #[test]
+    fn selected_exe_prefers_rel_key_then_falls_back_to_name() {
+        let exes = vec![exe("tool.exe", "bin/"), exe("tool.exe", "extra/")];
+        // 按唯一键命中具体子目录候选。
+        let t = tool_with(exes.clone(), Some("extra/tool.exe".into()));
+        assert_eq!(
+            t.selected_exe().map(|e| e.sub_path.as_str()),
+            Some("extra/")
+        );
+        // 旧配置只存文件名时回退到首个同名候选。
+        let t = tool_with(exes, Some("tool.exe".into()));
+        assert_eq!(t.selected_exe().map(|e| e.sub_path.as_str()), Some("bin/"));
+    }
+
+    #[test]
+    fn selected_exe_single_candidate_without_entry() {
+        let t = tool_with(vec![exe("only.exe", "顶层目录")], None);
+        assert_eq!(t.selected_exe().map(|e| e.name.as_str()), Some("only.exe"));
+        // 多候选且未选时不臆测。
+        let t = tool_with(
+            vec![exe("a.exe", "顶层目录"), exe("b.exe", "顶层目录")],
+            None,
+        );
+        assert!(t.selected_exe().is_none());
+    }
+
+    #[test]
+    fn display_version_falls_back_to_probe_version() {
+        let mut t = tool_with(Vec::new(), None);
+        assert_eq!(t.display_version(), None);
+        // 只有本地探测版本（无 tag）时也能展示（D-001）。
+        t.current_version = Some("14.1.0".into());
+        assert_eq!(t.display_version().as_deref(), Some("14.1.0"));
+        // release tag 优先。
+        t.current_tag = Some("v14.1.0".into());
+        assert_eq!(t.display_version().as_deref(), Some("v14.1.0"));
+    }
+
     #[test]
     fn repo_url_per_source() {
         assert_eq!(
-            UpdateSource::GitHub { owner: "BurntSushi".into(), repo: "ripgrep".into() }.repo_url(),
+            UpdateSource::GitHub {
+                owner: "BurntSushi".into(),
+                repo: "ripgrep".into()
+            }
+            .repo_url(),
             Some("https://github.com/BurntSushi/ripgrep".into())
         );
         assert_eq!(
-            UpdateSource::Gitee { owner: "foo".into(), repo: "bar".into() }.repo_url(),
+            UpdateSource::Gitee {
+                owner: "foo".into(),
+                repo: "bar".into()
+            }
+            .repo_url(),
             Some("https://gitee.com/foo/bar".into())
         );
         assert_eq!(
-            UpdateSource::GitLab { host: "gitlab.com".into(), project: "group/sub/proj".into() }
-                .repo_url(),
+            UpdateSource::GitLab {
+                host: "gitlab.com".into(),
+                project: "group/sub/proj".into()
+            }
+            .repo_url(),
             Some("https://gitlab.com/group/sub/proj".into())
         );
         assert_eq!(
@@ -272,13 +414,19 @@ mod tests {
     #[test]
     fn releases_url_per_source() {
         assert_eq!(
-            UpdateSource::GitHub { owner: "BurntSushi".into(), repo: "ripgrep".into() }
-                .releases_url(),
+            UpdateSource::GitHub {
+                owner: "BurntSushi".into(),
+                repo: "ripgrep".into()
+            }
+            .releases_url(),
             Some("https://github.com/BurntSushi/ripgrep/releases".into())
         );
         assert_eq!(
-            UpdateSource::GitLab { host: "gitlab.com".into(), project: "g/p".into() }
-                .releases_url(),
+            UpdateSource::GitLab {
+                host: "gitlab.com".into(),
+                project: "g/p".into()
+            }
+            .releases_url(),
             Some("https://gitlab.com/g/p/-/releases".into())
         );
         assert_eq!(UpdateSource::Manual.releases_url(), None);

@@ -60,10 +60,10 @@ fn apply_custom_theme(cx: &mut App) {
 
     // Phase 1: 全局旋钮对齐设计稿（字号/圆角）
     let theme = Theme::global_mut(cx);
-    theme.font_size = px(13.0);        // 设计稿基准 13px
-    theme.mono_font_size = px(12.0);   // 等宽 12px
-    theme.radius = px(8.0);            // 默认圆角 8px
-    theme.radius_lg = px(12.0);        // 大圆角 12px
+    theme.font_size = px(13.0); // 设计稿基准 13px
+    theme.mono_font_size = px(12.0); // 等宽 12px
+    theme.radius = px(8.0); // 默认圆角 8px
+    theme.radius_lg = px(12.0); // 大圆角 12px
 
     log::info!("已套用自定义主题（mode={mode:?}）");
 }
@@ -74,16 +74,24 @@ fn main() {
     Application::new()
         .with_assets(ui::assets::Assets)
         .run(|cx: &mut App| {
-        // 使用任何 GPUI Component 功能前必须调用。
-        gpui_component::init(cx);
-        // 套用内置自定义主题（改 src/theme.json 即可换配色）。
-        apply_custom_theme(cx);
+            // 使用任何 GPUI Component 功能前必须调用。
+            gpui_component::init(cx);
+            // 套用内置自定义主题（改 src/theme.json 即可换配色）。
+            apply_custom_theme(cx);
 
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let view = cx.new(|cx| AppView::new(window, cx));
-            // 窗口的第一层必须是 Root。
-            cx.new(|cx| Root::new(view, window, cx))
-        })
-        .expect("Failed to open window");
-    });
+            // 标题栏用 gpui-component 内置 `TitleBar`（见 root_view::render_title_bar）：
+            // 它要求 appears_transparent + traffic_light 占位，统一走 `title_bar_options()`，
+            // 这样 macOS 红绿灯位置、Windows 透明命中区都对齐组件预期。
+            let options = WindowOptions {
+                titlebar: Some(gpui_component::TitleBar::title_bar_options()),
+                ..WindowOptions::default()
+            };
+
+            cx.open_window(options, |window, cx| {
+                let view = cx.new(|cx| AppView::new(window, cx));
+                // 窗口的第一层必须是 Root。
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .expect("Failed to open window");
+        });
 }

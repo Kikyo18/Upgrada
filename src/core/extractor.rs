@@ -7,8 +7,7 @@ use anyhow::{Context, Result, bail};
 
 /// 将 `archive` 解压到 `dest` 目录（自动创建）。
 pub fn extract(archive: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir_all(dest)
-        .with_context(|| format!("创建解压目录失败: {}", dest.display()))?;
+    fs::create_dir_all(dest).with_context(|| format!("创建解压目录失败: {}", dest.display()))?;
 
     let lower = archive
         .file_name()

@@ -6,7 +6,24 @@
 //! `card.clone()` 渲染它（gpui `impl<V: Render> IntoElement for Entity<V>`）。卡用自身 `cx.listener`
 //! 改自身状态并 `cx.notify()`；需要触发表格更新的动作经 `WeakEntity<TableState>` 回流。
 //!
-//! 本轮**不做面板切换动画**（用户拍板），直接按 `panel` 渲染 主菜单 / 选择版本 / 更新日志 三选一。
+//! 面板内容仍直接按 `panel` 渲染；本轮先补结构和交互，不做高度形变动画。
+//!
+//! TODO(animation): P-001 - 多级滑动栈未实现
+//! 目标是 .pop-track 四面板横向滑动栈，需要动画序列号管理（复杂度中）
+//!
+//! TODO(future): P-004 - 段控视觉改为灰槽白底激活块
+//! 当前用 Button::primary()，目标是自定义灰槽 + 滑动激活块 + shadow-1
+//!
+//! TODO(future): P-005 - 段控缺少目标中的描述区域
+//! .pdesc 用于展示当前模式说明（常驻描述文本）
+//!
+//! TODO(custom-dialog): P-010 - 全文日志对话框不符合目标结构
+//! 当前用 gpui-component open_dialog().alert()，目标是自定义 .dlg 带来源 chip 和关闭按钮
+//!
+//! TODO(popover-direction): P-011 - 弹卡上/下翻转行为
+//! 需要根据下方空间切换 .popover.up，gpui-component 可能不支持
+
+use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -22,17 +39,19 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::core::models::{ReleaseInfo, UpdateSource};
-use crate::core::{source, version};
-use crate::ui::help_hint::{HelpHintHost, HelpHintPlacement, help_hint};
+use crate::core::models::{ReleaseInfo, TrackedTool};
+use crate::core::{github, source, version};
+use crate::ui::btn::btn;
+use crate::ui::help_hint::{ActiveHint, HelpHintHost, HelpHintPlacement, help_hint, tip_bubble};
 use crate::ui::tool_table::{Mode, ToolTableDelegate, show_release_notes};
 
-/// ⋯ 卡当前显示的面板（卡内多级切换；本轮无切换动画，直接按此渲染）。
+/// ⋯ 卡当前显示的面板（卡内多级切换；本轮无高度形变动画，直接按此渲染）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CardPanel {
     Main,
     Versions,
     Notes,
+    Edit,
 }
 
 /// releases 列表的懒加载状态（首次进入版本/日志面板时拉一次并缓存，省 GitHub 60/h 配额）。
@@ -48,19 +67,15 @@ const CARD_W: f32 = 320.;
 /// 版本/日志面板滚动区高度上限。
 const SCROLL_MAX_H: f32 = 268.;
 /// 版本/日志面板展示的最近条数上限。
-const MAX_ROWS: usize = 8;
+const MAX_ROWS: usize = 5; // P-008: 从 8 改为 5
 
 pub struct ToolCard {
     /// 回流：触发表格里对应行的更新流程。
     table: WeakEntity<TableState<ToolTableDelegate>>,
     /// 行键（append-only 下稳定，沿用现约束）。
     row_ix: usize,
-    /// 拉 releases 用的源快照。
-    source: UpdateSource,
-    /// 当前已装 tag（决定「用此版/回退」动词、徽标）。
-    current_tag: Option<String>,
-    /// 展示名。
-    name: String,
+    /// 工具快照。表格行保存后会同步刷新，卡内只读展示不直接持久化。
+    tool: TrackedTool,
     // —— UI 状态（卡独占，从 ToolRow 迁来）——
     panel: CardPanel,
     /// 段控：true=仅检查（不下载），false=下载并安装。
@@ -75,17 +90,29 @@ pub struct ToolCard {
     releases: ReleasesState,
     /// 日志面板当前选中的版本 tag。
     notes_tag: Option<String>,
-    /// 当前悬停的 `?` 提示键（即时悬停提示用；`None`=无）。
-    hovered_tip: Option<&'static str>,
+    /// 当前激活（hover 中）的 `?` 提示（即时悬停提示用；`None`=无）。
+    active_hint: Option<ActiveHint>,
+    /// 各 `?` 的窗口坐标 bounds（canvas 测量回写，用于把气泡置顶定位）。
+    hint_bounds: HashMap<&'static str, Bounds<Pixels>>,
+    /// 卡片自身的窗口坐标 bounds（卡片根 canvas 测量），用于把 `?` 的窗口坐标换算成卡内相对坐标。
+    card_bounds: Option<Bounds<Pixels>>,
 }
 
 impl HelpHintHost for ToolCard {
-    fn active_help_hint(&self) -> Option<&'static str> {
-        self.hovered_tip
+    fn active_hint(&self) -> Option<ActiveHint> {
+        self.active_hint.clone()
     }
 
-    fn set_active_help_hint(&mut self, key: Option<&'static str>) {
-        self.hovered_tip = key;
+    fn set_active_hint(&mut self, hint: Option<ActiveHint>) {
+        self.active_hint = hint;
+    }
+
+    fn set_hint_bounds(&mut self, key: &'static str, bounds: Bounds<Pixels>) {
+        self.hint_bounds.insert(key, bounds);
+    }
+
+    fn hint_bounds(&self, key: &str) -> Option<Bounds<Pixels>> {
+        self.hint_bounds.get(key).copied()
     }
 }
 
@@ -93,16 +120,12 @@ impl ToolCard {
     pub fn new(
         table: WeakEntity<TableState<ToolTableDelegate>>,
         row_ix: usize,
-        source: UpdateSource,
-        current_tag: Option<String>,
-        name: String,
+        tool: TrackedTool,
     ) -> Self {
         Self {
             table,
             row_ix,
-            source,
-            current_tag,
-            name,
+            tool,
             panel: CardPanel::Main,
             mode_check: false,
             backup: false,
@@ -110,8 +133,21 @@ impl ToolCard {
             target_tag: None,
             releases: ReleasesState::NotLoaded,
             notes_tag: None,
-            hovered_tip: None,
+            active_hint: None,
+            hint_bounds: HashMap::new(),
+            card_bounds: None,
         }
+    }
+
+    /// 外层表格行发生编辑/探测后刷新卡片快照，避免 popover 显示旧名称或旧源。
+    pub fn sync_tool(&mut self, tool: TrackedTool, cx: &mut Context<Self>) {
+        self.tool = tool;
+        cx.notify();
+    }
+
+    /// 删行后重排：把卡绑定的行键改到新位置（append-only 之外唯一会变索引的场景）。
+    pub fn set_row_ix(&mut self, row_ix: usize) {
+        self.row_ix = row_ix;
     }
 
     /// 首次进入版本/日志面板时拉一次 releases 并缓存。
@@ -120,7 +156,7 @@ impl ToolCard {
             return;
         }
         self.releases = ReleasesState::Loading;
-        let source = self.source.clone();
+        let source = self.tool.source.clone();
         // 铁律：阻塞 IO 进 unblock；UI 状态变更只在 this.update 里。
         cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || source::list_releases(&source)).await;
@@ -151,6 +187,29 @@ impl ToolCard {
         }
     }
 
+    fn request_edit(&self, cx: &mut Context<Self>) {
+        let row_ix = self.row_ix;
+        if let Some(table) = self.table.upgrade() {
+            table.update(cx, move |t, cx| {
+                let delegate = t.delegate_mut();
+                delegate.pending_edit_idx = Some(row_ix);
+                if delegate.active_popover_row == Some(row_ix) {
+                    delegate.active_popover_row = None;
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn run_local_probe(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let row_ix = self.row_ix;
+        if let Some(table) = self.table.upgrade() {
+            table.update(cx, move |t, cx| {
+                t.delegate_mut().probe_local(row_ix, window, cx);
+            });
+        }
+    }
+
     /// 已加载的 releases 中，按「含测试版」开关过滤后的最近若干条。
     fn shown_releases<'a>(&self, all: &'a [ReleaseInfo]) -> Vec<&'a ReleaseInfo> {
         all.iter()
@@ -164,30 +223,40 @@ impl ToolCard {
         let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
         let secondary = theme.secondary;
+        let background = theme.background;
+        let foreground = theme.foreground;
         let muted = theme.muted_foreground;
         let info = theme.info;
+        let border = theme.border;
+        let radius = theme.radius;
         let row_border = theme.table_row_border;
         let mode_check = self.mode_check;
+        let is_unchecked = self.tool.current_tag.is_none() && self.tool.current_version.is_none();
 
         // 标题行：名称 + 源 chip + 版本态（当前 →? 目标）。
-        let cur = self.current_tag.clone().unwrap_or_else(|| "—".into());
+        // 当前版本优先 release tag，缺失时回退本地探测版本（D-001）。
+        let cur = self.tool.display_version().unwrap_or_else(|| "—".into());
         let target = self
             .target_tag
             .clone()
-            .filter(|t| self.current_tag.as_deref() != Some(t.as_str()));
+            .filter(|t| self.tool.current_tag.as_deref() != Some(t.as_str()));
         let header = h_flex()
             .items_center()
             .gap_2()
-            .child(div().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.tool.name.clone()),
+            )
             .child(
                 Tag::secondary()
                     .small()
                     .rounded_full()
                     .bg(gpui::transparent_black())
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .text_size(px(11.))
-                    .child(self.source.kind_label()),
+                    .child(self.tool.source.kind_label()),
             )
             .child(div().flex_1())
             .child(
@@ -209,44 +278,61 @@ impl ToolCard {
             );
 
         // 段控（下载并安装 / 仅检查）+ ? 提示。
+        // P-004: 灰槽白底激活块——激活段 background 实底 + shadow_sm + foreground 文字，
+        // 未激活段透明 + muted 文字；整体 12px。用 div 自绘以贴合 .seg2 视觉。
+        let seg_button = |id: &'static str,
+                          label: &'static str,
+                          icon: &'static str,
+                          active: bool,
+                          check: bool| {
+            h_flex()
+                .id(id)
+                .flex_1()
+                .h(px(28.))
+                .gap_1()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .when(active, |s| {
+                    s.bg(background)
+                        .text_color(foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .shadow_sm()
+                })
+                .when(!active, |s| s.text_color(muted))
+                .child(Icon::empty().path(icon).size(px(13.)))
+                .child(label)
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.mode_check = check;
+                    cx.notify();
+                }))
+        };
         let seg = h_flex()
             .gap_2()
             .items_center()
             .child(
                 h_flex()
                     .flex_1()
-                    .gap_1()
-                    .p_1()
+                    .gap(px(3.))
+                    .p(px(3.))
                     .rounded_md()
                     .bg(secondary)
-                    .child(
-                        Button::new("mode-install")
-                            .label("下载并安装")
-                            .icon(Icon::empty().path("icons/down.svg"))
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
-                            .map(|b| if !mode_check { b.primary() } else { b.ghost() })
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.mode_check = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("mode-check")
-                            .label("仅检查")
-                            .icon(Icon::empty().path("icons/refresh.svg"))
-                            .px(px(13.))
-                            .py(px(7.))
-                            .text_size(px(13.))
-                            .rounded(px(8.))
-                            .map(|b| if mode_check { b.primary() } else { b.ghost() })
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.mode_check = true;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(seg_button(
+                        "mode-install",
+                        "下载并安装",
+                        "icons/down.svg",
+                        !mode_check,
+                        false,
+                    ))
+                    .child(seg_button(
+                        "mode-check",
+                        "仅检查",
+                        "icons/refresh.svg",
+                        mode_check,
+                        true,
+                    )),
             )
             .child(help_hint(
                 self,
@@ -313,7 +399,7 @@ impl ToolCard {
                                     .text_color(muted),
                             )
                             .child(div().text_sm().child("测试版通道"))
-                            .child(Tag::warning().small().rounded_full().child("BETA"))
+                            .child(beta_tag(cx))
                             .child(help_hint(
                                 self,
                                 "beta",
@@ -322,20 +408,66 @@ impl ToolCard {
                                 cx,
                             )),
                     )
-                    .child(
-                        Switch::new("beta").checked(self.beta).on_click(cx.listener(
-                            |this, checked: &bool, _w, cx| {
-                                this.beta = *checked;
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .child(Switch::new("beta").checked(self.beta).on_click(cx.listener(
+                        |this, checked: &bool, _w, cx| {
+                            this.beta = *checked;
+                            cx.notify();
+                        },
+                    ))),
             );
 
         // 导航项（选择版本 / 查看更新日志）。
         let target_text = self.target_tag.clone().unwrap_or_else(|| "最新".into());
         let menu = v_flex()
             .gap_1()
+            .when(is_unchecked, |this| {
+                let tint = crate::ui::style::soft_tint(info);
+                this.child(
+                    div()
+                        .p_3()
+                        .rounded(radius)
+                        .bg(tint.bg)
+                        .border_1()
+                        .border_color(tint.border)
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(info)
+                                        .child("这个工具还没有本地版本记录"),
+                                )
+                                .child(div().text_xs().text_color(muted).child(
+                                    "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
+                                ))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            btn("idle-check")
+                                                .sm()
+                                                .primary()
+                                                .label("检查更新")
+                                                .icon("icons/refresh.svg")
+                                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                                    this.run_trigger(Mode::Check, None, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            btn("idle-probe")
+                                                .sm()
+                                                .label("检测本地")
+                                                .icon("icons/search.svg")
+                                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                                    this.run_local_probe(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .child(self.nav_item(
                 "nav-versions",
                 "icons/clock.svg",
@@ -351,34 +483,18 @@ impl ToolCard {
                 None,
                 CardPanel::Notes,
                 cx,
+            ))
+            .child(self.nav_item(
+                "nav-edit",
+                "icons/edit.svg",
+                "编辑…",
+                None,
+                CardPanel::Edit,
+                cx,
             ));
 
-        // 底部主按钮（按 mode_check 决定文案 / mode，target 用当前选中版本）。
-        let go_label = if mode_check { "仅检查" } else { "下载并安装" };
-        let go_icon = if mode_check {
-            "icons/refresh.svg"
-        } else {
-            "icons/down.svg"
-        };
-        let footer = Button::new("main-go")
-            .primary()
-            .w_full()
-            .label(go_label)
-            .icon(Icon::empty().path(go_icon))
-            .px(px(13.))
-            .py(px(7.))
-            .text_size(px(13.))
-            .rounded(px(8.))
-            .on_click(cx.listener(|this, _ev, window, cx| {
-                let mode = if this.mode_check {
-                    Mode::Check
-                } else {
-                    Mode::Update
-                };
-                let target = this.target_tag.clone();
-                this.run_trigger(mode, target, window, cx);
-            }));
-
+        // 对齐 my.html `panelMain`：段控 + 开关 + 导航项，**无底部执行按钮**。
+        // 执行入口在行内快捷按钮（检查/更新）与右键菜单；⋯ 卡主面板只配置意图。
         v_flex()
             .w(px(CARD_W))
             .gap_3()
@@ -386,7 +502,6 @@ impl ToolCard {
             .child(seg)
             .child(switches)
             .child(menu)
-            .child(footer)
             .into_any_element()
     }
 
@@ -402,35 +517,43 @@ impl ToolCard {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let faint = crate::ui::style::faint(theme);
+        let mono = theme.mono_font_family.clone();
         let hover_bg = theme.secondary;
+        // my.html `.pm-item`：gap 11 / padding 9px 8px / 文案 12.5px；值 .mv 走 faint + mono 11px。
         h_flex()
             .id(id)
             .items_center()
-            .gap_2()
+            .gap(px(11.))
             .px_2()
-            .py_1p5()
+            .py(px(9.))
             .rounded_md()
             .cursor_pointer()
             .hover(move |h| h.bg(hover_bg))
-            .child(
-                Icon::empty()
-                    .path(icon)
-                    .size(px(16.))
-                    .text_color(muted),
-            )
-            .child(div().flex_1().text_sm().child(label))
+            .child(Icon::empty().path(icon).size(px(16.)).text_color(muted))
+            .child(div().flex_1().text_size(px(12.5)).child(label))
             .when_some(value, |this, v| {
-                this.child(div().text_sm().text_color(muted).child(v))
+                this.child(
+                    div()
+                        .font_family(mono)
+                        .text_size(px(11.))
+                        .text_color(faint)
+                        .child(v),
+                )
             })
             .child(
                 Icon::empty()
                     .path("icons/chevR.svg")
                     .size(px(16.))
-                    .text_color(muted),
+                    .text_color(faint),
             )
             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                this.panel = to;
-                cx.notify();
+                if matches!(to, CardPanel::Edit) {
+                    this.request_edit(cx);
+                } else {
+                    this.panel = to;
+                    cx.notify();
+                }
             }))
     }
 
@@ -444,7 +567,9 @@ impl ToolCard {
         // 预解析：最新稳定 tag + 过滤后要展示的若干条。
         let (latest_stable, shown_tags): (Option<String>, Vec<String>) = match &self.releases {
             ReleasesState::Loaded(all) => (
-                all.iter().find(|r| !r.prerelease).map(|r| r.tag_name.clone()),
+                all.iter()
+                    .find(|r| !r.prerelease)
+                    .map(|r| r.tag_name.clone()),
                 self.shown_releases(all)
                     .iter()
                     .map(|r| r.tag_name.clone())
@@ -477,12 +602,12 @@ impl ToolCard {
             .child(div().text_sm().child("含测试版"))
             .child(div().flex_1())
             .child(
-                Switch::new("beta-toggle").checked(self.beta).on_click(cx.listener(
-                    |this, checked: &bool, _w, cx| {
+                Switch::new("beta-toggle")
+                    .checked(self.beta)
+                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
                         this.beta = *checked;
                         cx.notify();
-                    },
-                )),
+                    })),
             );
 
         // 列表主体。
@@ -548,28 +673,42 @@ impl ToolCard {
         let success = theme.success;
 
         let tag = r.tag_name.clone();
-        let is_current = self.current_tag.as_deref() == Some(tag.as_str());
+        let is_current = self.tool.current_tag.as_deref() == Some(tag.as_str());
         let is_latest_stable = !r.prerelease && latest_stable == Some(tag.as_str());
 
-        // 徽标（最新稳定 / BETA / 当前 / 当前·最新）。
+        // 徽标（最新稳定 / BETA / 当前 / 当前·最新）。统一走 `tag_mini`（10px 语义浅底），
+        // 与 my.html `.tag-mini` 一致：当前=success / 最新稳定=info / BETA=magenta。
         let badge: Option<AnyElement> = if is_current && is_latest_stable {
-            Some(Tag::success().small().rounded_full().child("当前·最新").into_any_element())
+            Some(tag_mini(theme.success, "当前·最新").into_any_element())
         } else if is_current {
-            Some(Tag::success().small().rounded_full().child("当前").into_any_element())
+            Some(tag_mini(theme.success, "当前").into_any_element())
         } else if is_latest_stable {
-            Some(Tag::info().small().rounded_full().child("最新稳定").into_any_element())
+            Some(tag_mini(theme.info, "最新稳定").into_any_element())
         } else if r.prerelease {
-            Some(Tag::warning().small().rounded_full().child("BETA").into_any_element())
+            Some(tag_mini(theme.magenta, "BETA").into_any_element())
         } else {
             None
         };
 
-        // meta：日期（取 ISO 时间的日期段）。
-        let meta = r
+        // meta：日期（取 ISO 时间的日期段）+ 平台匹配资源大小（P-007）。
+        let date = r
             .published_at
             .as_deref()
             .map(|s| s.split('T').next().unwrap_or(s).to_string())
             .unwrap_or_default();
+        let size = github::select_asset(
+            r,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.tool.asset_pattern.as_deref(),
+        )
+        .map(|a| format_size(a.size));
+        let meta = match (date.is_empty(), size) {
+            (false, Some(sz)) => format!("{date} · {sz}"),
+            (true, Some(sz)) => sz,
+            (false, None) => date,
+            (true, None) => String::new(),
+        };
 
         // 右侧操作区。
         let actions: AnyElement = if is_current {
@@ -579,16 +718,16 @@ impl ToolCard {
                 .child("当前版本")
                 .into_any_element()
         } else {
-            let is_rollback = is_rollback(&tag, self.current_tag.as_deref());
+            let is_rollback = is_rollback(&tag, self.tool.current_tag.as_deref());
             let verb = if is_rollback { "回退" } else { "用此版" };
             let tag_note = tag.clone();
             let tag_pick = tag.clone();
             h_flex()
                 .gap_1()
                 .child(
-                    Button::new(("vnote", ix))
+                    btn(("vnote", ix))
                         .label("日志")
-                        .xsmall()
+                        .xs()
                         .ghost()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.notes_tag = Some(tag_note.clone());
@@ -597,15 +736,16 @@ impl ToolCard {
                         })),
                 )
                 .child(
-                    Button::new(("vpick", ix))
+                    // my.html `verRow`（行 1283）：日志=.btn.ghost.xs，用此版/回退**都是裸 .btn.xs**
+                    // （有边框默认变体），不是 primary。照图纸两态同款。
+                    btn(("vpick", ix))
                         .label(verb)
-                        .xsmall()
-                        .map(|b| if is_rollback { b } else { b.primary() })
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                        .xs()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            // P-007: 只回填目标版本，不立即触发更新
                             this.target_tag = Some(tag_pick.clone());
                             this.panel = CardPanel::Main;
-                            let target = this.target_tag.clone();
-                            this.run_trigger(Mode::Update, target, window, cx);
+                            cx.notify();
                         })),
                 )
                 .into_any_element()
@@ -618,15 +758,8 @@ impl ToolCard {
             .border_b_1()
             .border_color(row_border)
             .when(is_current, |this| {
-                // 当前版本行：success 6% alpha 背景（color-mix 近似）
-                // Hsla 转低透明度版本
-                let bg = gpui::Hsla {
-                    h: success.h,
-                    s: success.s,
-                    l: success.l,
-                    a: 0.06,
-                };
-                this.bg(bg)
+                // 当前版本行：success 极淡底（HTML color-mix success 6%）。
+                this.bg(crate::ui::style::wash(success))
             })
             .child(
                 v_flex()
@@ -640,7 +773,12 @@ impl ToolCard {
                             .when_some(badge, |this, b| this.child(b)),
                     )
                     .when(!meta.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(muted).child(SharedString::from(meta)))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(meta)),
+                        )
                     }),
             )
             .child(actions)
@@ -689,17 +827,31 @@ impl ToolCard {
                         .or_else(|| shown.first().map(|r| r.tag_name.clone()));
 
                     // 版本 chip（药丸样式：rounded_full）。
+                    let mono_chip = cx.theme().mono_font_family.clone();
+                    let muted_chip = cx.theme().muted_foreground;
                     let mut chips = h_flex().gap_1().flex_wrap();
                     for (ix, r) in shown.iter().enumerate() {
                         let tag = r.tag_name.clone();
                         let active = selected.as_deref() == Some(tag.as_str());
                         let tag_click = tag.clone();
                         chips = chips.child(
-                            Button::new(("nchip", ix))
+                            // my.html `.nchip`：mono 字体、11px；未选中=有边框药丸 + muted 字，
+                            // 选中=primary 药丸（白字）。自绘 btn 链 .font_family/.text_color 落到
+                            // self.style、render 末尾 refine——不会踩 gpui Button 的变体前景覆盖坑。
+                            btn(("nchip", ix))
                                 .label(tag)
-                                .xsmall()
+                                .xs()
+                                .px(px(9.)) // my.html `.nchip` padding 4·9（xs 默认 px8/py3）
+                                .py(px(4.))
                                 .rounded_full()
-                                .map(|b| if active { b.primary() } else { b.ghost() })
+                                .font_family(mono_chip.clone())
+                                .map(|b| {
+                                    if active {
+                                        b.primary()
+                                    } else {
+                                        b.text_color(muted_chip)
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.notes_tag = Some(tag_click.clone());
                                     cx.notify();
@@ -712,7 +864,7 @@ impl ToolCard {
                         .iter()
                         .find(|r| selected.as_deref() == Some(r.tag_name.as_str()));
                     let title = sel
-                        .map(|r| format!("{} {}", self.name, r.tag_name))
+                        .map(|r| format!("{} {}", self.tool.name, r.tag_name))
                         .unwrap_or_default();
                     let sel_tag = sel.map(|r| r.tag_name.clone()).unwrap_or_default();
                     let body_text = sel
@@ -720,7 +872,8 @@ impl ToolCard {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "（无 release notes）".into());
                     // GitHub notes 是 markdown，交给 TextView 解析；id 按选中 tag 区分。
-                    let md_id = SharedString::from(format!("card-notes/{}/{}", self.name, sel_tag));
+                    let md_id =
+                        SharedString::from(format!("card-notes/{}/{}", self.tool.name, sel_tag));
 
                     let notes = div()
                         .id("nbody")
@@ -743,17 +896,21 @@ impl ToolCard {
                         )
                         .overflow_y_scrollbar();
 
-                    v_flex().gap_2().child(chips).child(notes).into_any_element()
+                    v_flex()
+                        .gap_2()
+                        .child(chips)
+                        .child(notes)
+                        .into_any_element()
                 }
             }
         };
 
-        // 「全文」→ 复用 tool_table 的对话框（按当前选中版本取 body）。
-        let footer = Button::new("fulllog")
-            .ghost()
+        // 「全文」→ 复用 tool_table 的对话框（按当前选中版本取 body）。my.html 行 1321 = `.btn.sm`。
+        let footer = btn("fulllog")
+            .sm()
             .w_full()
             .label("在对话框中看全文")
-            .icon(Icon::empty().path("icons/ext.svg"))
+            .icon("icons/ext.svg")
             .on_click(cx.listener(|this, _ev, window, cx| {
                 let picked = if let ReleasesState::Loaded(all) = &this.releases {
                     let shown = this.shown_releases(all);
@@ -769,7 +926,7 @@ impl ToolCard {
                     None
                 };
                 if let Some((tag, body)) = picked {
-                    let name = this.name.clone();
+                    let name = this.tool.name.clone();
                     show_release_notes(window, cx, &name, &tag, body.as_deref());
                 }
             }));
@@ -783,12 +940,87 @@ impl ToolCard {
             .into_any_element()
     }
 
-    /// 子面板左上角的「返回主菜单」按钮。
+    // ---------------- 编辑设置面板 ----------------
+    fn render_edit_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let radius = theme.radius;
+        let secondary = theme.secondary;
+        let border = theme.border;
+        let target = self
+            .tool
+            .entry
+            .clone()
+            .unwrap_or_else(|| "未选择".to_string());
+        let probe = self
+            .tool
+            .probe
+            .as_ref()
+            .map(|p| format!("{} · {}", p.version, p.timestamp))
+            .unwrap_or_else(|| "尚未探测".to_string());
+
+        v_flex()
+            .w(px(CARD_W))
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.back_button(cx))
+                    .child(div().font_weight(FontWeight::MEDIUM).child("编辑设置")),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(radius)
+                    .bg(secondary)
+                    .border_1()
+                    .border_color(border)
+                    .child(summary_row(
+                        "安装目录",
+                        self.tool.install_dir.display().to_string(),
+                        cx,
+                    ))
+                    .child(summary_row("目标程序", target, cx))
+                    .child(summary_row("本地版本", probe, cx))
+                    .child(summary_row(
+                        "资源规则",
+                        self.tool
+                            .asset_pattern
+                            .clone()
+                            .unwrap_or_else(|| "自动匹配".to_string()),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("完整字段、目标程序选择和资源匹配预览在编辑表单中处理。"),
+            )
+            .child(
+                btn("open-full-edit")
+                    .primary()
+                    .w_full()
+                    .label("打开完整编辑表单")
+                    .icon("icons/edit.svg")
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.request_edit(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 子面板左上角的「返回主菜单」按钮。my.html `.back`：26×26 无边框、muted、hover 显形。
     fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         Button::new("card-back")
             .ghost()
             .xsmall()
             .icon(Icon::empty().path("icons/chevL.svg"))
+            .w(px(26.))
+            .h(px(26.))
+            .p_0()
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.panel = CardPanel::Main;
                 cx.notify();
@@ -802,12 +1034,131 @@ impl Render for ToolCard {
         if matches!(self.panel, CardPanel::Versions | CardPanel::Notes) {
             self.ensure_releases(cx);
         }
-        match self.panel {
+        let content: AnyElement = match self.panel {
             CardPanel::Main => self.render_main(window, cx),
             CardPanel::Versions => self.render_versions(window, cx),
             CardPanel::Notes => self.render_notes(window, cx),
-        }
+            CardPanel::Edit => self.render_edit_panel(window, cx),
+        };
+
+        // 卡片根：测量自身 bounds（供气泡换算相对坐标）+ 内容 + 置顶气泡（最后子元素）。
+        // 气泡作为根的**最后一个子元素**，画在所有内容与其边框之上（gpui border 画在子元素之后，
+        // 故必须把气泡抬到带边框容器之外才能盖住分割线/右边框，见 help_hint 模块头注）。
+        let entity = cx.entity();
+        div()
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        // 仅当变化时 notify：首次测得触发一次重渲染（气泡据此定位），之后不回流。
+                        entity.update(cx, |c, cx| {
+                            if c.card_bounds != Some(bounds) {
+                                c.card_bounds = Some(bounds);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(content)
+            .children(self.render_active_tip(cx))
     }
+}
+
+impl ToolCard {
+    /// 把激活的 `?` 气泡定位为卡片根的最后子元素（置顶）。需已测得该 `?` 与卡片的 bounds。
+    fn render_active_tip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hint = self.active_hint.clone()?;
+        let tip = self.hint_bounds.get(hint.key)?;
+        let card = self.card_bounds.as_ref()?;
+        // `?` 相对卡片的坐标。
+        let rel_x = f32::from(tip.origin.x - card.origin.x);
+        let rel_y = f32::from(tip.origin.y - card.origin.y);
+        let card_w = f32::from(card.size.width);
+        let card_h = f32::from(card.size.height);
+        const BUBBLE_W: f32 = 212.0;
+        // 水平：OpenRight 左缘对齐 `?`；OpenLeft 右缘对齐 `?`。再钳进卡片宽内——不越过卡片
+        // 右边框区（从而也不会被 popover 右边框盖住）。
+        let left = match hint.placement {
+            HelpHintPlacement::OpenRight => rel_x,
+            HelpHintPlacement::OpenLeft => rel_x + 15.0 - BUBBLE_W,
+        };
+        let left = left.clamp(0.0, (card_w - BUBBLE_W).max(0.0));
+        // 垂直：气泡底贴在 `?` 上方约 5px，向上展开（高度自适应，用 bottom inset 定位）。
+        let bottom = (card_h - (rel_y - 5.0)).max(0.0);
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .bottom(px(bottom))
+                .child(tip_bubble(hint.text, cx))
+                .into_any_element(),
+        )
+    }
+}
+
+fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(64.))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_sm()
+                .font_family(theme.mono_font_family.clone())
+                .child(value),
+        )
+}
+
+/// 字节数 → 人类可读体积（与 downloader/probe 同口径）。
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// my.html `.tag-mini`：10px / padding 1·6 / radius 10 / 600 字重 / 语义浅底（soft_tint）。
+/// 统一 BETA / 最新稳定 / 当前 / 当前·最新 四种徽标——避免各处用 `Tag` 变体导致尺寸不齐，
+/// 且语义浅底走 [`style::soft_tint`]，根治暗色下 magenta_light 浅底 + magenta 浅字糊成一团的坑。
+fn tag_mini(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
+    let tint = crate::ui::style::soft_tint(color);
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(10.))
+        .bg(tint.bg)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(tint.fg)
+        .child(label.into())
+}
+
+/// 测试版通道开关旁的 BETA 小徽标（magenta 语义浅底）。
+fn beta_tag(cx: &App) -> impl IntoElement {
+    tag_mini(cx.theme().magenta, "BETA")
 }
 
 /// 选中的 tag 相对当前已装版本是否为「回退」（更旧）。current 为 None（未装）时不算回退。

@@ -51,20 +51,30 @@ const ICONS: &[(&str, &[u8])] = &[
     icon!("sun"),  // 浅色
     icon!("moon"), // 深色
     // —— ⋯ 卡 / 面板导航（供 tool-card-view 复用）——
-    icon!("chev"),  // 展开（下）
-    icon!("chevL"), // 返回（左）
-    icon!("chevR"), // 进入（右）
-    icon!("save"),  // 更新前备份
-    icon!("flask"), // 测试版通道
-    icon!("note"),  // 更新日志
-    icon!("clock"), // 选择版本
-    icon!("dots"),  // 行尾 ⋯（kebab）
-    icon!("x"),     // 关闭
+    icon!("chev"),         // 展开（下）
+    icon!("chevL"),        // 返回（左）
+    icon!("chevR"),        // 进入（右）
+    icon!("save"),         // 更新前备份
+    icon!("flask"),        // 测试版通道
+    icon!("note"),         // 更新日志
+    icon!("clock"),        // 选择版本
+    icon!("dots"),         // 行尾 ⋯（kebab）
+    icon!("x"),            // 关闭
+    icon!("file"),         // 目标程序
+    icon!("check"),        // 成功 / 已选中
+    icon!("alert-circle"), // 错误提示
+    icon!("search"),       // 本地版本探测
+    icon!("chevron-down"), // 下拉展开
     // —— 右键菜单管理项 ——
     icon!("folder"), // 在资源管理器中打开
     icon!("edit"),   // 编辑
     icon!("eyeoff"), // 忽略此版本
     icon!("trash"),  // 从列表移除
+    // —— 标题栏窗口控制（gpui-component TitleBar 用 IconName::Window* → 这些路径）——
+    icon!("window-minimize"), // 最小化
+    icon!("window-maximize"), // 最大化
+    icon!("window-restore"),  // 还原（最大化后）
+    icon!("window-close"),    // 关闭
 ];
 
 impl AssetSource for Assets {

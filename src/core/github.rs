@@ -1,6 +1,6 @@
 //! GitHub API：获取最新 release + 选择匹配当前平台的资源。
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 use crate::core::models::{AssetInfo, ReleaseInfo};
 
