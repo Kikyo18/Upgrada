@@ -7,19 +7,18 @@ use gpui_component::{
     ActiveTheme, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
-    notification::Notification,
     popover::Popover,
     progress::Progress,
     scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
     tag::Tag,
-    text::TextView,
     v_flex,
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
 use crate::core::{config, downloader, extractor, github, local_probe, source, timefmt, version};
 use crate::ui::btn::btn;
+use crate::ui::root_view::{AppView, ToastKind};
 use crate::ui::style;
 use crate::ui::tool_card::ToolCard;
 
@@ -46,9 +45,6 @@ pub enum Mode {
     Check,
     Update,
 }
-
-/// 通知去重的命名空间标记：同一工具的通知互相替换，不堆叠。
-struct ToolNote;
 
 #[derive(Clone)]
 pub enum ToolStatus {
@@ -96,42 +92,74 @@ pub struct ToolTableDelegate {
     /// 运行时列宽（px），与 `style::table::COL_W` 同序、同长。索引 0=工具列仍走 flex_1，
     /// 其 col_w 渲染时忽略（只作占位）。会话内拖拽可变，不持久化（见 design A-3）。
     pub(crate) col_w: Vec<f32>,
-    /// 列宽拖拽态：`(列索引, 起始鼠标 x, 起始列宽)`。None=未拖拽。
+    /// 列宽拖拽态：`(列索引, 起始鼠标 x, 起始列宽, 本次最小宽)`。None=未拖拽。
     /// 单列调整模型（业界标准）：拖第 i 列右缘只改第 i 列宽，grip 跟手、其余列不变。
     /// 由表头 grip 的 `on_mouse_down` 置位，根层 `on_mouse_move` 改宽，`on_mouse_up` 清空。
-    pub(crate) dragging_col: Option<(usize, f32, f32)>,
+    /// 第 4 项「本次最小宽」在拖拽开始那一刻按内容测一次（纯文本列实测文字宽 + 内距，
+    /// 组件列取静态 `COL_MIN_W`），整个手势复用——不每帧测量，兼顾「按内容限制」与性能。
+    pub(crate) dragging_col: Option<(usize, f32, f32, f32)>,
     /// 当前 hover 的列索引（用于 grip pill 平滑高亮动效，Q1=B）。None=无。
     pub(crate) hovered_col: Option<usize>,
     /// grip pill 逐帧动画状态（每列一份）。**手动驱动**，不依赖 `with_animation`
     /// —— 把动画进度从「元素挂载生命周期」解耦：切页重挂载表格元素树时，进度仍在
-    /// delegate 里不丢，渲染时按 `Instant` 直接算出当前进度，故不会闪（见 `grip_progress`）。
-    /// 同时支持移入/移出双向 Q 弹动画（改 target + 记 start 即可）。
+    /// delegate 里不丢，渲染时按 `Instant` 直接算出当前进度，故不会闪（见 `GripAnim::step`）。
+    /// 移入/移出双向均按 my.html `--ease` 减速曲线平滑过渡（经 `retarget` 续接）。
     pub(crate) grip_anim: Vec<GripAnim>,
+    /// 上提 toast 用的 AppView 弱引用（与 `cards` 同款「建表后回填」，见 `AppView::new`）。
+    /// 反馈统一走 AppView 的底部居中 toast（E-027），故表内动作经此触达。None=尚未回填。
+    pub(crate) app: Option<WeakEntity<AppView>>,
 }
 
 /// 单列 grip pill 的逐帧动画状态。
 ///
-/// `progress` 是当前显示进度（0=基态灰、1=高亮蓝），`target` 是目标进度（1=hover/drag、
-/// 0=空闲）。每帧把 `progress` 朝 `target` 推进：`start` 是本段过渡的起始时刻，按 Q 弹
-/// 缓动 `custom_ease` 算出当前 progress。已到位（progress==target 且超过 duration）后
-/// 不再请求帧，零空闲开销。
+/// 与 my.html `.col-resize` 的 CSS `transition` 数学等价：每段过渡是「从起点 `from` 按
+/// **已逝时间** `t = elapsed/DURATION` 经减速曲线插到 `target`」的闭式函数
+/// （`from + (target-from)·ease(t)`），与帧率无关——而非「每帧朝 target 挪一截」的逐帧
+/// 复利递推（那样会吃掉 ease-out 的减速尾巴、提前冲顶、且越高帧率收敛越快）。
+///
+/// `progress` 是当前显示进度（0=基态灰、1=高亮蓝），渲染取它；中途反向时它又充当新一段
+/// 的起点（见 `retarget`），故打断续接从「眼下可见位置」平滑接上、不跳变。已到位
+/// （progress==target）后不再请求帧，零空闲开销。
 #[derive(Clone, Copy)]
 pub(crate) struct GripAnim {
     pub progress: f32,
-    pub target: f32,
-    pub start: Instant,
+    /// 本段过渡的起点进度。`retarget` 改向时快照当前 `progress` 写入。
+    from: f32,
+    target: f32,
+    /// 本段过渡的起始时刻。`retarget` 改向时重置为此刻。
+    start: Instant,
 }
 
 impl GripAnim {
-    const DURATION: Duration = Duration::from_millis(180);
+    const DURATION: Duration = style::motion::dur::GRIP;
 
     /// 空闲初值：进度 0、目标 0、start 为此刻（无过渡在跑）。
     fn idle() -> Self {
         Self {
             progress: 0.,
+            from: 0.,
             target: 0.,
             start: Instant::now(),
         }
+    }
+
+    /// 改向：把当前显示进度快照为新起点、设新目标、以此刻为过渡起点。中途反向时从
+    /// 「眼下可见位置」平滑续接（不回跳到 0/1）。目标未变则不打断，让原过渡走完。
+    fn retarget(&mut self, target: f32) {
+        if self.target == target {
+            return;
+        }
+        self.from = self.progress;
+        self.target = target;
+        self.start = Instant::now();
+    }
+
+    /// 立即归位到 target（无过渡）：起点/进度/目标一并对齐，active 即为假。
+    fn settle(&mut self, target: f32) {
+        self.progress = target;
+        self.from = target;
+        self.target = target;
+        self.start = Instant::now();
     }
 
     /// 是否还需要继续推进（progress 没追上 target）。
@@ -139,16 +167,14 @@ impl GripAnim {
         (self.progress - self.target).abs() > 0.001
     }
 
-    /// 按当前时间推进一帧，返回新的 progress。已到 duration 则钉在 target。
+    /// 按已逝时间闭式插值：`from → target` 经减速曲线 `ease_primary_value`，与 CSS
+    /// `transition` 等价、与帧率无关。到 duration 即钉在 target。
     fn step(&self) -> f32 {
         if !self.active() {
             return self.target;
         }
-        let elapsed = self.start.elapsed();
-        let t = (elapsed.as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
-        let eased = custom_ease(t);
-        // 从「上一帧 progress」过渡到 target —— 重新挂载时 progress 可能已在中间值。
-        self.progress + (self.target - self.progress) * eased
+        let t = (self.start.elapsed().as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
+        self.from + (self.target - self.from) * style::motion::ease_primary_value(t)
     }
 }
 
@@ -182,7 +208,13 @@ impl ToolTableDelegate {
             dragging_col: None,
             hovered_col: None,
             grip_anim: vec![GripAnim::idle(); 6],
+            app: None,
         }
+    }
+
+    /// 回填 AppView 弱引用（建表后由 `AppView::new` 调用），让管线/右键动作能上报 toast。
+    pub fn set_app(&mut self, app: WeakEntity<AppView>) {
+        self.app = Some(app);
     }
 
     /// 对所有行做一次「仅检查」。
@@ -201,24 +233,117 @@ impl ToolTableDelegate {
         }
     }
 
-    /// 列宽拖拽：开始。记下被拖列、起始鼠标 x 与该列当前宽度（单列调整，design D1）。
-    /// 由表头 grip 的 `on_mouse_down(Left)` 调用；含工具列（col 0）在内的每列都可调，
-    /// 末列「操作」无 grip 故不会进来。
-    pub fn begin_col_drag(&mut self, col: usize, mouse_x: f32) {
+    /// 列宽拖拽：开始。记下被拖列、起始鼠标 x、该列当前宽度，以及**本次手势的最小宽度**
+    /// （单列调整，design D1）。由表头 grip 的 `on_mouse_down(Left)` 调用；含工具列（col 0）
+    /// 在内的每列都可调，末列「操作」无 grip 故不会进来。
+    ///
+    /// 最小宽度按内容自适应：在此处（手势开始）**测一次**该列内容真实宽度，存进拖拽态、整手势
+    /// 复用——不每帧算（满足性能要求）。这样工具列只有 "AAA" 时下限就小、不再被固定 120 卡住。
+    pub fn begin_col_drag(
+        &mut self,
+        col: usize,
+        mouse_x: f32,
+        window: &Window,
+        mono_font: &SharedString,
+    ) {
         if col >= self.col_w.len() {
             return;
         }
-        self.dragging_col = Some((col, mouse_x, self.col_w[col]));
+        let min_w = self.measure_col_min(col, window, mono_font);
+        self.dragging_col = Some((col, mouse_x, self.col_w[col], min_w));
+    }
+
+    /// 测量某列「按内容自适应」的最小宽度（px）。纯文本列实测内容最宽行 + 单元格左右内距；
+    /// 组件列（来源 chip / 状态圆点 / 操作按钮）内容非纯文本、宽度本就固定，退回静态
+    /// `COL_MIN_W`。只在 [`begin_col_drag`] 调一次，整手势复用，不每帧算。
+    ///
+    /// 文本测量走 gpui `WindowTextSystem::shape_line().width`（按当前字体/字号真实排版宽度）。
+    /// 工具列 / 上次检查列用 UI 字体；版本列含 mono + 箭头图标 + 两段 gap，按各段实测相加。
+    /// 来源 chip / 状态圆点 / 操作按钮内容非纯文本、宽度本就固定，退回静态 `COL_MIN_W`。
+    fn measure_col_min(&self, col: usize, window: &Window, mono_font: &SharedString) -> f32 {
+        // 绝对地板：即使内容极短也保留这点宽度，避免拖到完全看不见。
+        const FLOOR: f32 = 48.0;
+        let pad = style::table::CELL_PX * 2.0;
+        let font_size = px(style::font::STRONG);
+        let ui_font = window.text_style().font_family.clone();
+
+        // 测单行纯文本在指定字体下的像素宽（空串记 0）。各列内容均无换行，安全。
+        let measure = |text: &str, font: &SharedString| -> f32 {
+            if text.trim().is_empty() {
+                return 0.0;
+            }
+            let mut run = window.text_style().to_run(text.len());
+            run.font.family = font.clone();
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(text.to_string().into(), font_size, &[run], None);
+            f32::from(shaped.width)
+        };
+
+        match col {
+            // 工具列：纯文本 display_name（UI 字体）。
+            0 => {
+                let mut max_w = 0.0_f32;
+                for r in &self.rows {
+                    let name = r.tool.display_name();
+                    max_w = max_w.max(measure(&name, &ui_font));
+                }
+                (max_w + pad).max(FLOOR)
+            }
+            // 版本列：当前版本 + 箭头图标 + 最新版本（两段 mono），含 2 段 gap(6) + 箭头(ICON_XS)。
+            // 无 latest 时只有当前版本一段。逐行取最宽。
+            2 => {
+                let gap = 6.0;
+                let arrow_w = style::dims::ICON_XS;
+                let mut max_w = 0.0_f32;
+                for r in &self.rows {
+                    let current = r.tool.display_version().unwrap_or_else(|| "—".into());
+                    let cur_w = measure(&current, mono_font);
+                    let row_w = match &r.latest {
+                        Some(release) => {
+                            // 当前 + gap + 箭头 + gap + 最新。
+                            cur_w
+                                + gap
+                                + arrow_w
+                                + gap
+                                + measure(&release.tag_name, mono_font)
+                        }
+                        None => cur_w,
+                    };
+                    max_w = max_w.max(row_w);
+                }
+                (max_w + pad).max(FLOOR)
+            }
+            // 上次检查列：相对时间纯文本（「3 天前」/「从未」），UI 字体。
+            4 => {
+                let mut max_w = 0.0_f32;
+                for r in &self.rows {
+                    let t = match &r.tool.last_checked {
+                        Some(s) => timefmt::relative_from_utc_string(s),
+                        None => "从未".into(),
+                    };
+                    max_w = max_w.max(measure(&t, &ui_font));
+                }
+                (max_w + pad).max(FLOOR)
+            }
+            // 组件列（chip/状态/按钮）：静态下限。
+            _ => style::table::COL_MIN_W
+                .get(col)
+                .copied()
+                .unwrap_or(FLOOR),
+        }
     }
 
     /// 列宽拖拽：进行中。单列调整——只改被拖列宽，兜底最小列宽。grip 跟手成立：
     /// 布局自左向右定宽，改第 i 列只让其右缘及右侧列整体右移，被抓的右缘位移 == 鼠标位移。
     /// 返回是否真的改了宽（用于决定 notify）。由根层 `on_mouse_move` 调用。
     pub fn drag_col_to(&mut self, mouse_x: f32) -> bool {
-        let Some((col, start_x, start_w)) = self.dragging_col else {
+        let Some((col, start_x, start_w, min_w)) = self.dragging_col else {
             return false;
         };
-        let new_w = (start_w + (mouse_x - start_x)).max(style::table::MIN_COL_W);
+        // 最小宽度在手势开始时已按内容测好（见 begin_col_drag），整手势复用、不每帧算。
+        let new_w = (start_w + (mouse_x - start_x)).max(min_w);
         if (self.col_w[col] - new_w).abs() < 0.5 {
             return false;
         }
@@ -242,11 +367,7 @@ impl ToolTableDelegate {
     fn reconcile_grip_targets(&mut self) {
         let hovered = self.hovered_col;
         for (i, g) in self.grip_anim.iter_mut().enumerate() {
-            let target = if hovered == Some(i) { 1.0 } else { 0.0 };
-            if g.target != target {
-                g.target = target;
-                g.start = Instant::now();
-            }
+            g.retarget(if hovered == Some(i) { 1.0 } else { 0.0 });
         }
     }
 
@@ -256,20 +377,15 @@ impl ToolTableDelegate {
     pub fn reset_grip(&mut self) {
         self.hovered_col = None;
         for g in self.grip_anim.iter_mut() {
-            g.progress = 0.;
-            g.target = 0.;
-            g.start = Instant::now();
+            g.settle(0.);
         }
     }
 
-    /// 设定某列 grip 的目标进度，并以此刻为过渡起点（双向 Q 弹动画的入口）。
+    /// 设定某列 grip 的目标进度，从眼下可见位置平滑续接（双向减速过渡的入口）。
     /// hover 进入/拖拽开始 → target=1；移出/拖拽结束 → target=0。
     fn set_grip_target(&mut self, col: usize, target: f32) {
         if let Some(g) = self.grip_anim.get_mut(col) {
-            if g.target != target {
-                g.target = target;
-                g.start = Instant::now();
-            }
+            g.retarget(target);
         }
     }
 
@@ -397,20 +513,18 @@ impl ToolTableDelegate {
                     });
                     persist_tool_snapshot(config_path, save_tool).await;
                     push_note(
+                        &this,
                         cx,
-                        &slug,
-                        Notification::success(SharedString::from(format!(
-                            "{slug} 本地版本：{version}"
-                        ))),
+                        SharedString::from(format!("{slug} 本地版本：{version}")),
+                        ToastKind::Success,
                     );
                 }
                 Err(e) => {
                     push_note(
+                        &this,
                         cx,
-                        &slug,
-                        Notification::error(SharedString::from(format!(
-                            "{slug} 本地版本探测失败：{e:#}"
-                        ))),
+                        SharedString::from(format!("{slug} 本地版本探测失败：{e:#}")),
+                        ToastKind::Error,
                     );
                 }
             }
@@ -523,10 +637,10 @@ impl ToolTableDelegate {
             .border_b_1()
             .border_color(border)
             .text_color(head_fg)
-            .text_size(px(12.));
+            .text_size(px(style::font::SECONDARY));
         for (i, label) in headers.iter().enumerate() {
             // my.html `thead th .col-resize`：列右缘「居中短握把」。基态 3×16 border 色矮圆角条；
-            // hover/拖拽该列时平滑过渡到 60% 高 + info 蓝 + 发光环（逐帧 Q 弹动画，见 grip_pill）。
+            // hover/拖拽该列时按减速曲线平滑过渡到 60% 高 + info 蓝 + 发光环（见 grip_pill）。
             // 最后一列「操作」无握把。
             //
             // 渲染态来自 `grip_anim[i].progress`（0~1），而非 `with_animation` —— 这样切页重挂载
@@ -548,7 +662,7 @@ impl ToolTableDelegate {
                 .when(i != last_col, |c| {
                     c.child(
                         // 握把热区：列右缘 9px 宽贯穿全高，光标 col-resize。mouse_down 起拖、
-                        // on_hover 翻 hovered_col 并设 grip 动画目标（双向 Q 弹）；move/up 在根层接。
+                        // on_hover 翻 hovered_col 并设 grip 动画目标（双向减速过渡）；move/up 在根层接。
                         div()
                             .id(("col-grip", i))
                             .absolute()
@@ -562,10 +676,11 @@ impl ToolTableDelegate {
                             .cursor_col_resize()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |t, ev: &MouseDownEvent, _w, cx| {
+                                cx.listener(move |t, ev: &MouseDownEvent, window, cx| {
                                     let start_x = f32::from(ev.position.x);
+                                    let mono = cx.theme().mono_font_family.clone();
                                     let d = t.delegate_mut();
-                                    d.begin_col_drag(i, start_x);
+                                    d.begin_col_drag(i, start_x, window, &mono);
                                     d.set_grip_target(i, 1.0);
                                     cx.stop_propagation();
                                     cx.notify();
@@ -594,11 +709,12 @@ impl ToolTableDelegate {
         // 末尾 flex 充填位：列未占满容器时补白、占满后塌成 0（配合外层横滚）。
         let header = header.child(div().flex_1().min_w_0());
 
-        // 行区：纵向可滚。
+        // 行区：纵向可滚。每行错落入场（stagger）——首次挂载逐行 spring 浮入，
+        // 切走再切回 Tools 页元素卸载重挂会自动重播（用稳定 id，无需额外状态）。
         let row_count = self.rows.len();
         let mut body = v_flex().id("tool-rows").flex_1().min_h_0();
         for ix in 0..row_count {
-            body = body.child(self.render_row(ix, window, cx));
+            body = body.child(row_enter(ix, self.render_row(ix, window, cx)));
         }
         let body = body.overflow_y_scrollbar();
 
@@ -681,6 +797,7 @@ impl ToolTableDelegate {
             let cell = div()
                 .w(px(self.col_w[col_ix]))
                 .flex_shrink_0()
+                .overflow_hidden() // 内容超出列宽时在本格内裁剪，绝不溢出到邻列
                 .py(px(style::table::ROW_PY))
                 .px(px(style::table::CELL_PX))
                 .child(content);
@@ -727,7 +844,10 @@ impl ToolTableDelegate {
     ) -> AnyElement {
         let row = &self.rows[row_ix];
         match col_ix {
-            0 => div().child(row.tool.display_name()).into_any_element(),
+            0 => div()
+                .text_size(px(style::font::STRONG))
+                .child(row.tool.display_name())
+                .into_any_element(),
             1 => {
                 // "来源"列 chip：my.html `.src-chip` 是 inline `<span>`，宽度由内容（"GitHub"）决定、
                 // **不撑满 `<td>`**。gpui-component `Tag` 内部 `div().flex()` 无显式宽度，放进 block
@@ -743,7 +863,7 @@ impl ToolTableDelegate {
                             .bg(gpui::transparent_black())
                             .border_1()
                             .border_color(cx.theme().border)
-                            .text_size(px(11.))
+                            .text_size(px(style::font::STRONG))
                             .child(row.tool.source.kind_label()),
                     )
                     .into_any_element()
@@ -766,39 +886,48 @@ impl ToolTableDelegate {
                         cx.theme().muted_foreground
                     };
 
-                    v_flex()
-                        .gap(px(2.))
+                    // my.html `.vercell`：inline-flex 一行内联——当前版本 + 箭头图标 + 最新版本，
+                    // 整行可点击查看 notes。各文本段 `whitespace_nowrap` 防止窄列按字符换行。
+                    h_flex()
+                        .id(("latest-notes", row_ix))
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
                         .child(
-                            // 当前版本行（.vcur）
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_family(mono_font.clone())
-                                .text_size(px(13.))
+                                .text_size(px(style::font::STRONG))
                                 .child(current),
                         )
                         .child(
-                            // 最新版本行（.vnew），可点击查看 notes
-                            div()
-                                .id(("latest-notes", row_ix))
-                                .font_family(mono_font)
-                                .text_size(px(12.))
-                                .text_color(latest_color)
-                                .cursor_pointer()
-                                .child(format!("→ {}", latest))
-                                .on_click(cx.listener(move |_this, _ev, window, cx| {
-                                    show_release_notes(
-                                        window,
-                                        cx,
-                                        &name,
-                                        &tag_for_click,
-                                        body.as_deref(),
-                                    );
-                                })),
+                            Icon::empty()
+                                .path("icons/arrow.svg")
+                                .size(px(style::dims::ICON_XS))
+                                .flex_shrink_0()
+                                .text_color(latest_color),
                         )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(mono_font)
+                                .text_size(px(style::font::STRONG))
+                                .text_color(latest_color)
+                                .when(is_update_avail, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(latest),
+                        )
+                        .on_click(cx.listener(move |_this, _ev, window, cx| {
+                            show_release_notes(window, cx, &name, &tag_for_click, body.as_deref());
+                        }))
                         .into_any_element()
                 } else {
                     // 没有 latest release，只显示当前版本
                     div()
+                        .whitespace_nowrap()
                         .font_family(mono_font)
+                        .text_size(px(style::font::STRONG))
                         .child(current)
                         .into_any_element()
                 }
@@ -816,7 +945,7 @@ impl ToolTableDelegate {
                     None => ("从未".into(), style::faint(cx.theme())),
                 };
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(style::font::STRONG))
                     .text_color(color)
                     .child(text)
                     .into_any_element()
@@ -931,7 +1060,7 @@ impl ToolTableDelegate {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(12.5))
+                    .text_size(px(style::font::BODY))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name.clone()),
             )
@@ -940,7 +1069,7 @@ impl ToolTableDelegate {
                     .items_center()
                     .gap_1()
                     .font_family(mono.clone())
-                    .text_size(px(11.))
+                    .text_size(px(style::font::LABEL))
                     .text_color(muted)
                     .map(|el| {
                         if is_idle {
@@ -1164,13 +1293,15 @@ impl ToolTableDelegate {
                 info,
                 danger_tint,
                 secondary_hover,
-                cx.listener(move |this, _ev, window, cx| {
+                cx.listener(move |this, _ev, _window, cx| {
                     let name = name.clone();
+                    let app = this.delegate().app.clone();
                     this.delegate_mut().remove_row(row_ix, cx);
-                    window.push_notification(
-                        Notification::success(SharedString::from(format!("已从列表移除 {name}"))),
-                        cx,
-                    );
+                    if let Some(app) = app {
+                        let _ = app.update(cx, |app, cx| {
+                            app.push_toast(format!("已从列表移除 {name}"), ToastKind::Success, cx);
+                        });
+                    }
                 }),
             ));
         }
@@ -1221,7 +1352,7 @@ fn ctx_item(
         .px(px(style::ctxmenu::ITEM_PX))
         .py(px(style::ctxmenu::ITEM_PY))
         .rounded(px(style::radius::MD))
-        .text_size(px(13.));
+        .text_size(px(style::font::STRONG));
 
     if !enabled {
         // 禁用态：置灰、不接事件。
@@ -1248,7 +1379,7 @@ fn ctx_item(
         .when_some(kbd, |el, k| {
             el.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(style::font::MICRO))
                     .text_color(muted.opacity(0.7))
                     .child(k),
             )
@@ -1264,7 +1395,7 @@ fn ctx_item(
 /// **进度来源**：`progress` 由 `ToolTableDelegate::grip_anim[i].progress` 逐帧驱动
 /// （见 `step_grip_anim` + `render_table` 里的 `request_animation_frame`），**不**用
 /// `with_animation`。这样把动画进度从「元素挂载生命周期」解耦：切页重挂载表格元素树时
-/// progress 不丢（已落定则渲染基态、不闪），移入/移出双向都按 Q 弹缓动平滑过渡。
+/// progress 不丢（已落定则渲染基态、不闪），移入/移出双向都按减速曲线平滑过渡。
 ///
 /// **颜色插值**：灰→蓝走 RGB 空间（`lerp_rgb`），避免 HSLA 色相环绕行产生「灰→绿→蓝」。
 ///
@@ -1312,32 +1443,6 @@ fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// 自定义缓动函数：对齐 my.html 的 `cubic-bezier(.22, .61, .36, 1)`。
-///
-/// 这是一个**轻微弹性**的缓动曲线（ease-out 带轻微回弹感），比标准 ease-out 更 Q 弹。
-/// 控制点：P1(.22, .61) P2(.36, 1.0)，结尾加速产生"弹性"感。
-///
-/// 简化近似：用分段三次函数模拟 cubic-bezier（精确实现需要牛顿迭代求解 t）。
-fn custom_ease(t: f32) -> f32 {
-    // cubic-bezier(.22, .61, .36, 1) 的近似实现
-    // 分析：P1(.22, .61) 表示 22% 时间点达到 61% 进度（前期快速）
-    //       P2(.36, 1.0) 表示 36% 时间点已达到 100% 进度（提前到达并保持）
-    // 这种曲线产生"弹性"效果：快速到达目标后略有停顿/缓冲
-    let t = t.clamp(0.0, 1.0);
-
-    // 使用三次贝塞尔曲线的解析近似
-    // B(t) = (1-t)³P₀ + 3(1-t)²tP₁ + 3(1-t)t²P₂ + t³P₃
-    // 其中 P₀=(0,0), P₁=(.22,.61), P₂=(.36,1), P₃=(1,1)
-    // P₀ 贡献 0、P₃ 贡献 t³，故只算 P₁、P₂、P₃ 三项。
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let one_minus_t = 1.0 - t;
-    let one_minus_t2 = one_minus_t * one_minus_t;
-
-    // 计算 y 值（进度）：3(1-t)²t·0.61 + 3(1-t)t²·1.0 + t³·1.0
-    3.0 * one_minus_t2 * t * 0.61 + 3.0 * one_minus_t * t2 + t3
-}
-
 /// RGB 空间线性插值（修复 HSLA 插值的「灰→绿→蓝」色相环绕行问题）。
 ///
 /// **为什么不用 HSLA**：灰色（低饱和度）到彩色（高饱和度）的 HSLA 插值会在色相环上
@@ -1353,6 +1458,42 @@ fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let alpha = a.a + (b.a - a.a) * t;
     // 转回 Hsla（gpui 内部表示）
     Hsla::from(gpui::Rgba { r, g, b: b_val, a: alpha })
+}
+
+/// 表格行错落入场（stagger）：每行从下方 `offset::ROW` 浮入 + 淡入，第 `ix` 行延迟
+/// `STAGGER*ix` 起播，用 spring 曲线的轻微 overshoot 制造「弹一下到位」的存在感。
+///
+/// **手法**：单条 `Animation`，时长 = 该行的延迟 + 单行时长。把延迟段「hold 在 0」、
+/// 其后才把局部进度喂 spring——这样无需多条 Animation 或额外状态，just works。用稳定 id
+/// `("row-enter", ix)`：首次挂载播一次；切走再切回 Tools 页元素树卸载重挂 → 自动重播。
+/// 延迟按行号封顶（cap 8 行），避免行多时末行等太久。
+fn row_enter(ix: usize, row: AnyElement) -> AnyElement {
+    let cap_ix = ix.min(8);
+    let delay = style::motion::dur::STAGGER.as_secs_f32() * cap_ix as f32;
+    let active = style::motion::dur::ROW.as_secs_f32();
+    let total = delay + active;
+    div()
+        .relative()
+        .child(row)
+        .with_animation(
+            ("row-enter", ix),
+            // 时长 = 延迟 + 单行时长；easing 在闭包内按「先 hold 后 spring」自行重映射，
+            // 故这里用线性，把时间轴原样交给闭包处理。
+            Animation::new(Duration::from_secs_f32(total)),
+            move |this, t| {
+                // t 是 0..1 的线性整体进度；换算回「已过秒数」再切出该行的局部进度。
+                let elapsed = t * total;
+                let local = if elapsed <= delay {
+                    0.0
+                } else {
+                    ((elapsed - delay) / active).clamp(0.0, 1.0)
+                };
+                let s = style::motion::spring_value(local);
+                this.opacity(local.clamp(0.0, 1.0))
+                    .top(px((1.0 - s) * style::motion::offset::ROW))
+            },
+        )
+        .into_any_element()
 }
 
 /// 状态列：下载时用进度条；其余用「彩色圆点 + 文案」。`UpdateAvailable` 的圆点带呼吸脉冲。
@@ -1386,7 +1527,7 @@ fn render_status(s: &ToolStatus, row_ix: usize, cx: &App) -> AnyElement {
     let dot = if pulse {
         dot.with_animation(
             ("status-pulse", row_ix),
-            Animation::new(Duration::from_millis(1600))
+            Animation::new(style::motion::dur::PULSE)
                 .repeat()
                 .with_easing(pulsating_between(0.35, 1.0)),
             |this, delta| this.opacity(delta),
@@ -1399,10 +1540,256 @@ fn render_status(s: &ToolStatus, row_ix: usize, cx: &App) -> AnyElement {
     h_flex()
         .gap_2()
         .items_center()
+        .text_size(px(style::font::STRONG))
         .text_color(color)
         .child(dot)
         .child(status_text(s))
         .into_any_element()
+}
+
+/// 清洗 release notes markdown，**防止 gpui-component 渲染器在 Windows ~1MB 主线程栈上栈溢出崩溃**。
+///
+/// 根因：`TextView::markdown` 的渲染走 `node::render_block`/`render_list_item` 递归（无深度上限），
+/// 叠加 gpui 自身的布局递归，深嵌套/超长/含原始 HTML 的 notes 会把主线程栈撑爆（`0xC000041D`）。
+/// 解析与渲染都在主线程内部进行、无法外部拦截，故只能在喂进去之前先「拆弹」：
+/// 1. 限制总长度（GitHub notes 极少超过 24KB，超出截断）。
+/// 2. 压平列表/引用的嵌套缩进（深嵌套是递归的主要触发源）。
+/// 3. 剥除原始 HTML 标签（`<details>`/嵌套 `<div>` 会触发第二条递归引擎 html5ever）。
+pub(crate) fn sanitize_release_notes(raw: &str) -> String {
+    const MAX_LEN: usize = 24 * 1024; // GitHub notes 极少超过此长度
+    const MAX_INDENT: usize = 8; // 列表嵌套缩进上限（空格数）
+    const MAX_QUOTES: usize = 2; // 引用嵌套深度上限
+
+    // 按字符边界安全截断（不在多字节中间切断）。
+    let raw = if raw.len() > MAX_LEN {
+        let mut end = MAX_LEN;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        // 1) 压平前导缩进（嵌套列表）到 MAX_INDENT。
+        let indent = line.len() - line.trim_start().len();
+        let body = &line[indent..];
+        let clamped = indent.min(MAX_INDENT);
+
+        // 2) 压平引用深度（"> > > ..."）。
+        let mut rest = body;
+        let mut quotes = 0usize;
+        while let Some(r) = rest.strip_prefix('>') {
+            quotes += 1;
+            rest = r.strip_prefix(' ').unwrap_or(r);
+        }
+        let quotes = quotes.min(MAX_QUOTES);
+
+        for _ in 0..clamped {
+            out.push(' ');
+        }
+        for _ in 0..quotes {
+            out.push_str("> ");
+        }
+        // 3) 剥除原始 HTML 标签（含 `<...>` 的尖括号片段），避免 html5ever 递归引擎。
+        out.push_str(&strip_html_tags(rest));
+        out.push('\n');
+    }
+    out
+}
+
+/// 剥除一行里的 HTML 标签（`<...>` 片段），保留标签外的文本。用于 release notes 清洗。
+fn strip_html_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0usize;
+    for ch in line.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 剥除行内 markdown 标记（`**bold**` / `*it*` / `` `code` `` / `[text](url)`），只留可读文本。
+/// 纯文本渲染器用——我们不渲染富文本，但要去掉这些标记符号免得满屏 `**`/反引号。
+fn strip_inline_marks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // `**` / `*` / `` ` `` / `_` 强调标记：跳过标记符本身，保留中间文本。
+            b'*' | b'`' | b'_' | b'~' => {
+                i += 1;
+            }
+            // `[text](url)` → 只保留 text。
+            b'[' => {
+                if let Some(close) = line[i + 1..].find(']') {
+                    let text = &line[i + 1..i + 1 + close];
+                    out.push_str(text);
+                    let after = i + 1 + close + 1;
+                    // 跳过紧随的 `(...)` 链接目标。
+                    if line[after..].starts_with('(') && let Some(paren) = line[after..].find(')') {
+                        i = after + paren + 1;
+                        continue;
+                    }
+                    i = after;
+                    continue;
+                }
+                out.push('[');
+                i += 1;
+            }
+            _ => {
+                // 按字符边界推进（多字节 UTF-8 安全）。
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// 把 release notes（markdown）渲染成**扁平纯文本视图**，**根除 `TextView::markdown` 的栈溢出**。
+///
+/// 背景：gpui-component 0.5.1 的 markdown 渲染走 `node::render_block`/`render_list_item` 无深度上限
+/// 递归（解析+渲染都在主线程内部），深嵌套 notes 会撑爆 Windows ~1MB 主线程栈而崩溃（`0xC000041D`）。
+/// 库版本锁定不能改，清洗输入也拦不全。故彻底绕开它：按行解析成扁平 `v_flex`，每行一个 `div`
+/// （兄弟节点是**迭代**不是递归，gpui 文本布局对单行也是迭代的），稳定性优先。
+///
+/// 代价：失去富文本（加粗/链接高亮/可选中复制）。release notes 是锦上添花，纯文本完全可读，
+/// 权衡下取稳。保留的层次：标题加粗放大、列表带 • 前缀与缩进、引用左竖线 + 弱化、代码等宽浅底。
+pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
+    let cleaned = sanitize_release_notes(raw);
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let faint = style::faint(theme);
+    let mono = theme.mono_font_family.clone();
+    let code_tint = style::soft_tint(theme.muted_foreground);
+    let quote_border = theme.border;
+
+    let mut col = v_flex().gap(px(3.)).w_full();
+    let mut in_code = false;
+
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start();
+
+        // 代码围栏 ``` 开关：围栏行本身不渲染。
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+
+        // 代码块内：等宽、浅底、原样（不剥标记）。
+        if in_code {
+            col = col.child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .bg(code_tint.bg)
+                    .font_family(mono.clone())
+                    .text_size(px(style::font::SECONDARY))
+                    .text_color(fg)
+                    .child(SharedString::from(line.to_string())),
+            );
+            continue;
+        }
+
+        // 空行：留一道小间隔。
+        if trimmed.is_empty() {
+            col = col.child(div().h(px(4.)));
+            continue;
+        }
+
+        // 标题 `#`..`######`：去 # 加粗放大。
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let level = 1 + rest.chars().take_while(|&c| c == '#').count();
+            let text = trimmed.trim_start_matches('#').trim();
+            let size = match level {
+                1 => style::font::SEC_H,
+                2 => style::font::STRONG + 2.,
+                _ => style::font::STRONG,
+            };
+            col = col.child(
+                div()
+                    .w_full()
+                    .pt(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(size))
+                    .text_color(fg)
+                    .child(SharedString::from(strip_inline_marks(text))),
+            );
+            continue;
+        }
+
+        // 引用 `>`：左竖线 + 弱化文字。
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            let text = strip_inline_marks(rest.trim_start());
+            col = col.child(
+                div()
+                    .w_full()
+                    .border_l_2()
+                    .border_color(quote_border)
+                    .pl(px(8.))
+                    .text_size(px(style::font::SECONDARY))
+                    .text_color(muted)
+                    .child(SharedString::from(text)),
+            );
+            continue;
+        }
+
+        // 列表项 `-` / `*` / `+` / `1.`：• 前缀 + 按原缩进缩进。
+        let indent = line.len() - trimmed.len();
+        let is_ul = trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("+ ");
+        let is_ol = {
+            let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+            digits > 0 && trimmed[digits..].starts_with(". ")
+        };
+        if is_ul || is_ol {
+            let body = if is_ul {
+                &trimmed[2..]
+            } else {
+                let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+                &trimmed[digits + 2..]
+            };
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .pl(px(8. + indent as f32 * 2.))
+                    .items_start()
+                    .child(div().text_color(faint).child("•"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(style::font::SECONDARY))
+                            .text_color(fg)
+                            .child(SharedString::from(strip_inline_marks(body))),
+                    ),
+            );
+            continue;
+        }
+
+        // 普通段落。
+        col = col.child(
+            div()
+                .w_full()
+                .text_size(px(style::font::SECONDARY))
+                .text_color(fg)
+                .child(SharedString::from(strip_inline_marks(trimmed))),
+        );
+    }
+
+    col.into_any_element()
 }
 
 /// 弹出对话框显示 release notes。
@@ -1414,22 +1801,16 @@ pub(crate) fn show_release_notes(
     body: Option<&str>,
 ) {
     let title = SharedString::from(format!("{} {}", slug, tag));
-    let content = SharedString::from(body.unwrap_or("（无 release notes）").to_string());
-    // markdown 视图的稳定 id（按 slug/tag 区分，使不同 notes 各持自己的解析状态）。
-    let md_id = SharedString::from(format!("release-notes/{slug}/{tag}"));
+    let raw = body.unwrap_or("（无 release notes）").to_string();
 
-    window.open_dialog(cx, move |dialog, window, cx| {
+    window.open_dialog(cx, move |dialog, _window, cx| {
         dialog.title(title.clone()).alert().width(px(600.)).child(
             v_flex()
                 .p_4()
                 .max_h(px(400.))
                 .overflow_y_scrollbar()
-                // GitHub release notes 是 markdown，交给 TextView 解析渲染。
-                .child(
-                    TextView::markdown(md_id.clone(), content.clone(), window, cx)
-                        .w_full()
-                        .selectable(true),
-                ),
+                // release notes 走扁平纯文本渲染（绕开 TextView::markdown 的栈溢出递归）。
+                .child(render_release_notes_body(&raw, cx)),
         )
     });
 }
@@ -1467,10 +1848,21 @@ fn set_status(
     });
 }
 
-/// 弹出一条通知（按 `slug` 去重：同一工具的旧通知会被替换）。
-fn push_note(cx: &mut AsyncWindowContext, slug: &str, note: Notification) {
-    let note = note.id1::<ToolNote>(SharedString::from(slug.to_owned()));
-    let _ = cx.update(|window, cx| window.push_notification(note, cx));
+/// 弹出一条底部居中 toast（经 delegate 持有的 `WeakEntity<AppView>` 上提到 `push_toast`；E-027）。
+///
+/// toast 单条显示、新条覆盖旧条，天然「同时只一条」，故不再需要旧 `push_notification` 的
+/// `slug` id 去重。窗口/视图已销毁时静默忽略。
+fn push_note(
+    this: &WeakEntity<TableState<ToolTableDelegate>>,
+    cx: &mut AsyncWindowContext,
+    text: SharedString,
+    kind: ToastKind,
+) {
+    let _ = this.update(cx, |t, cx| {
+        if let Some(app) = t.delegate().app.clone() {
+            let _ = app.update(cx, |app, cx| app.push_toast(text, kind, cx));
+        }
+    });
 }
 
 /// 持久化某工具的版本/检查时间（后台 load→改→save，按 source + install_dir 定位）。
@@ -1563,11 +1955,10 @@ async fn run_update(
                         ToolStatus::Error(format!("未找到版本 {tag}")),
                     );
                     push_note(
+                        &this,
                         cx,
-                        &slug,
-                        Notification::error(SharedString::from(format!(
-                            "{slug}：未找到版本 {tag}"
-                        ))),
+                        SharedString::from(format!("{slug}：未找到版本 {tag}")),
+                        ToastKind::Error,
                     );
                     return;
                 }
@@ -1575,10 +1966,10 @@ async fn run_update(
             Err(e) => {
                 set_status(&this, cx, row_ix, ToolStatus::Error(format!("{e:#}")));
                 push_note(
+                    &this,
                     cx,
-                    &slug,
-                    Notification::error(SharedString::from(format!("{e:#}")))
-                        .title(SharedString::from(format!("{slug} 列出版本失败"))),
+                    SharedString::from(format!("{slug} 列出版本失败：{e:#}")),
+                    ToastKind::Error,
                 );
                 return;
             }
@@ -1590,10 +1981,10 @@ async fn run_update(
             Err(e) => {
                 set_status(&this, cx, row_ix, ToolStatus::Error(format!("{e:#}")));
                 push_note(
+                    &this,
                     cx,
-                    &slug,
-                    Notification::error(SharedString::from(format!("{e:#}")))
-                        .title(SharedString::from(format!("{slug} 检查失败"))),
+                    SharedString::from(format!("{slug} 检查失败：{e:#}")),
+                    ToastKind::Error,
                 );
                 return;
             }
@@ -1654,11 +2045,10 @@ async fn run_update(
         if mode == Mode::Check {
             if !up_to_date {
                 push_note(
+                    &this,
                     cx,
-                    &slug,
-                    Notification::info(SharedString::from(format!(
-                        "{slug} 有新版本 {installed_tag}"
-                    ))),
+                    SharedString::from(format!("{slug} 有新版本 {installed_tag}")),
+                    ToastKind::Info,
                 );
             }
             return;
@@ -1685,11 +2075,10 @@ async fn run_update(
                 ToolStatus::Error("未找到匹配当前平台的资源".into()),
             );
             push_note(
+                &this,
                 cx,
-                &slug,
-                Notification::error(SharedString::from(format!(
-                    "{slug}：未找到匹配当前平台的资源"
-                ))),
+                SharedString::from(format!("{slug}：未找到匹配当前平台的资源")),
+                ToastKind::Error,
             );
             return;
         }
@@ -1728,9 +2117,10 @@ async fn run_update(
             ToolStatus::Error(format!("下载失败：{e:#}")),
         );
         push_note(
+            &this,
             cx,
-            &slug,
-            Notification::error(SharedString::from(format!("{slug} 下载失败：{e:#}"))),
+            SharedString::from(format!("{slug} 下载失败：{e:#}")),
+            ToastKind::Error,
         );
         return;
     }
@@ -1756,9 +2146,10 @@ async fn run_update(
             ToolStatus::Error(format!("解压失败：{e:#}")),
         );
         push_note(
+            &this,
             cx,
-            &slug,
-            Notification::error(SharedString::from(format!("{slug} 解压失败：{e:#}"))),
+            SharedString::from(format!("{slug} 解压失败：{e:#}")),
+            ToastKind::Error,
         );
         return;
     }
@@ -1806,10 +2197,9 @@ async fn run_update(
     });
 
     push_note(
+        &this,
         cx,
-        &slug,
-        Notification::success(SharedString::from(format!(
-            "{slug} 已更新到 {installed_tag}"
-        ))),
+        SharedString::from(format!("{slug} 已更新到 {installed_tag}")),
+        ToastKind::Success,
     );
 }

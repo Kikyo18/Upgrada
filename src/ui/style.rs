@@ -90,7 +90,7 @@ pub mod dims {
 
     /// ⋯ 高级卡固定宽度（HTML `.popover` 320px）。
     pub const CARD_W: f32 = 320.;
-    /// 居中编辑模态宽度（HTML `.edit-dlg` 540px）。
+    /// 居中编辑模态对话框宽度（HTML `.edit-dlg` 540px）。
     pub const MODAL_W: f32 = 540.;
     /// 全文日志对话框宽度（HTML `.dlg` 560px）。
     pub const DIALOG_W: f32 = 560.;
@@ -113,7 +113,7 @@ pub mod radius {
     pub const MD: f32 = 8.;
     /// HTML `--r-lg`：弹层/菜单/大卡（= `theme.radius_lg`）。
     pub const LG: f32 = 12.;
-    /// HTML `--r-xl`：对话框/模态最外层。
+    /// HTML `--r-xl`：模态对话框最外层。
     pub const XL: f32 = 14.;
     /// 药丸/胶囊（chip、源段控 pill、状态点容器），足够大以保证半圆端。
     pub const PILL: f32 = 9999.;
@@ -141,8 +141,13 @@ pub mod table {
     pub const COL_W: [f32; 6] = [220., 90., 130., 160., 150., 128.];
     /// 工具列（flex_1）的最小宽度，避免窄窗口下挤没。
     pub const COL_TOOL_MIN: f32 = 180.;
-    /// 列宽拖拽的最小值，防止把列拖到 0 宽看不见。
-    pub const MIN_COL_W: f32 = 60.;
+    /// 每列拖拽的最小宽度（px）。顺序：工具 / 来源 / 版本 / 状态 / 上次检查 / 操作。
+    ///
+    /// 旧版用单一全局 `MIN_COL_W=60` 夹所有列，但 60 减去单元格左右内距（`CELL_PX`×2=28）
+    /// 只剩 32px 给内容 → "GitHub" chip、版本号等装不下而溢出到邻列。各列内容宽度不同，
+    /// 本就不该共用一个下限。这里按「该列内容最小宽 + 28 内距」分别取值，拖到最窄正好
+    /// 卡在内容不溢出处；再配合单元格 `overflow_hidden` 裁剪兜底（动态超长内容也只在本格内裁掉）。
+    pub const COL_MIN_W: [f32; 6] = [120., 92., 112., 108., 84., 112.];
 }
 
 /// 右键上下文菜单刻度 —— 路线 B 自绘 `.ctxmenu`（不用 gpui-component `PopupMenu`），
@@ -161,21 +166,347 @@ pub mod ctxmenu {
     pub const EDGE_PAD: f32 = 6.;
 }
 
-/// 字号刻度 —— `my.html` 的细分字号（10 / 10.5 / 11 / 12 / 12.5 / 13px…）比 gpui 的
-/// rem 档（`text_xs≈9.75`、`text_sm≈11.4`、`text_base=13`）更密。
+/// 字号语义档 —— UI 全局**唯一字号来源**。按「用途语义」命名（而非像素值），
+/// 调用点表达意图、字号体系可整体微调。对齐 `design/my.html` 的字号分布。
 ///
-/// 规则：**优先用 gpui 语义档**（`text_xs/sm/base/lg`，随主题缩放、最省心）；只有当
-/// 设计明确需要档与档之间的精确值（如 chip 的 10px、meta 的 10.5px）时，才用这里的
-/// `px()` 字面量。详见 STYLE-GUIDE「字号」对照表。
+/// 铁律：**所有 `.text_size(px(..))` / `.text_sm()` / `.text_xs()` 一律改用本模块常量**，
+/// 不再散落字面量或 gpui rem 档（rem 档 `text_xs≈9.75 / text_sm≈11.4 / text_base=13`
+/// 与设计的 11/12/12.5 对不齐，且随主题缩放漂移）。详见 STYLE-GUIDE §字号对照表。
+///
+/// 字号阶梯（my.html 实测分布：主力 11/12/12.5/13，小号 9/10/10.5，标题 16/23）：
 pub mod font {
-    /// chip / tag-mini 文字（HTML 多处 10–11px）。
-    pub const CHIP: f32 = 11.;
-    /// 极小标注：probe 方式芯片、exe 体积等（HTML 10.5px）。
-    pub const MICRO: f32 = 10.5;
-    /// tag-mini 徽标（HTML 10px）。
+    /// 超小 tag（BETA / 最新稳定 等 `tag-mini`，my.html 9px）。
+    pub const TAG: f32 = 9.;
+    /// 徽标数字（侧栏 rail badge，my.html 10px）。
     pub const BADGE: f32 = 10.;
-    /// 整页 section 标题（HTML `.sec-h` 16px / 600 / letter-spacing -.01em）。
+    /// 极小标注：probe 方式芯片、exe 体积、meta 时间戳（my.html 10.5px）。
+    pub const MICRO: f32 = 10.5;
+    /// 标签 / chip / 次要说明文字（my.html 11px）。
+    pub const LABEL: f32 = 11.;
+    /// 提示气泡 qtip 正文（my.html 11.5px）。
+    pub const TIP: f32 = 11.5;
+    /// 次要正文：辅助说明、列表 meta、表格次要列（my.html 12px）。
+    pub const SECONDARY: f32 = 12.;
+    /// 正文默认：表单标签、卡片正文、大多数文字（my.html 12.5px）。
+    pub const BODY: f32 = 12.5;
+    /// 正文强调：工具名称、版本号、表格行、对话框正文。手动定为 14px（高于 my.html 13px，
+    /// 用户偏好——表格行文字更清晰）。
+    pub const STRONG: f32 = 14.;
+    /// 区块标题（整页 `.sec-h`，my.html 16px / 600 / letter-spacing -.01em）。
     pub const SEC_H: f32 = 16.;
-    /// 整页标题（HTML `.page-title` 23px / 600）。
+    /// 整页标题（`.page-title`，my.html 23px / 600）。
     pub const PAGE_TITLE: f32 = 23.;
+
+    /// 兼容旧名：chip 文字旧称 `CHIP`（= `LABEL` 11px）。新代码用 `LABEL`。
+    pub const CHIP: f32 = LABEL;
+}
+
+/// 动效 token 层 —— 把 `design/my.html` 的动效系统翻译成 Rust 侧可复用的常量与 helper，
+/// 作为 UI 代码里所有动效的**唯一取值来源**。规范全文见 `design/STYLE-GUIDE.md` §4.11。
+///
+/// 为什么需要这一层：`my.html` 有一套严谨的动效系统（单一 `--ease: cubic-bezier(.22,.61,.36,1)`
+/// 统一曲线、时长按组件层级分档），但 Rust 侧各处即兴写死 `Duration::from_millis(160)`/
+/// `ease_out_quint()`/手写 `custom_ease`，时长与曲线散落、新增动效只能照抄易漂移。本模块把时长
+/// 钉成命名刻度、把曲线钉成精确贝塞尔 helper，后续所有动效都从这里取。
+///
+/// 铁律：
+/// - **动效时长一律取 `motion::dur::*`**，不要再写裸 `Duration::from_millis(..)`。
+/// - **减速进场/出场曲线一律 `motion::ease_primary()`**（喂 `with_easing`）或
+///   `motion::ease_primary_value(t)`（逐帧管线直接调用），不要再直接 `ease_out_quint()`/手写近似。
+/// - 对称过渡用 gpui 内置 `ease_in_out`、呼吸循环用 `pulsating_between`（二者经 `use gpui::*` 取用，
+///   本模块不重包装，仅在 STYLE-GUIDE 配方表登记何时用谁）。
+pub mod motion {
+    /// 命名时长刻度 —— 归纳 `my.html` 各动效的数值成命名常量，**不改任何数值**，仅命名。
+    /// 单位 ms。来源逐条对照 `my.html` 注释。
+    pub mod dur {
+        use std::time::Duration;
+
+        /// 右键上下文菜单进场（`@keyframes ctxin` .12s）。
+        pub const CTX_MENU: Duration = Duration::from_millis(120);
+        /// exe / set 下拉菜单进场（`@keyframes ctxin` .14s）。
+        pub const DROPDOWN: Duration = Duration::from_millis(140);
+        /// 编辑模态对话框进场（`.edit-dlg` `ctxin` .16s）。
+        pub const MODAL: Duration = Duration::from_millis(160);
+        /// ⋯ 弹卡本体进出（`.popover` .16s，本体受 Popover 黑盒限制不实现，此值供内部面板切换参考）。
+        pub const POPOVER: Duration = Duration::from_millis(160);
+        /// toast 底部反馈进出（`.toast` .2s）。
+        pub const TOAST: Duration = Duration::from_millis(200);
+        /// switch 开关底色过渡（`.switch` .2s）。
+        pub const SWITCH: Duration = Duration::from_millis(200);
+        /// chevron 旋转（`.chev` .2s）。
+        pub const CHEVRON: Duration = Duration::from_millis(200);
+        /// `?` 气泡进场（`.qtip` .14s）。
+        pub const QTIP: Duration = Duration::from_millis(140);
+        /// ⋯ 弹卡面板高度形变（`.pop-nav` .28s）。
+        pub const POP_NAV: Duration = Duration::from_millis(280);
+        /// ⋯ 弹卡面板横滑（`.pop-track` .3s）。
+        pub const POP_TRACK: Duration = Duration::from_millis(300);
+        /// 内联面板展开（Rust 增强 `collapsible`，图纸无；260ms 减速撑开）。
+        pub const COLLAPSE: Duration = Duration::from_millis(260);
+        /// 导航高亮 pill 滑动（Rust 增强，图纸无；220ms 对称滑动）。
+        pub const NAV_PILL: Duration = Duration::from_millis(220);
+        /// 列宽 grip pill 过渡（图纸 `--col-resize` .18s）。
+        pub const GRIP: Duration = Duration::from_millis(180);
+        /// 状态圆点呼吸（`@keyframes pulse` 1.6s 循环）。
+        pub const PULSE: Duration = Duration::from_millis(1600);
+
+        // —— 自主设计的「存在感」转场时长（图纸无；故意比 my.html 的微过渡更长，让动作看得见）——
+        /// 应用启动整体内容入场（淡入 + 上浮）。
+        pub const APP_ENTER: Duration = Duration::from_millis(420);
+        /// 页面切换转场（新页淡入 + 横向轻移）。
+        pub const PAGE: Duration = Duration::from_millis(300);
+        /// 表格行错落入场的单行时长（每行 spring 浮入）。
+        pub const ROW: Duration = Duration::from_millis(380);
+        /// 表格行错落入场的逐行延迟步进（第 i 行延迟 i×STAGGER 起播）。
+        pub const STAGGER: Duration = Duration::from_millis(45);
+        /// 居中模态对话框进场（遮罩淡入 + 卡片上滑就位，模拟「淡入缩放」就位感；稳重不跳脱）。
+        /// 240ms：纯减速曲线、配合可见的上滑位移，进场看得清又不拖沓。
+        pub const MODAL_ENTER: Duration = Duration::from_millis(240);
+    }
+
+    /// 进场位移量（px）—— 对应 `my.html` 各进场动效的 `translateY`。
+    ///
+    /// 上移收敛进场（ctxin / popover / modal / qtip）在 animator 里用 `(1.0 - delta) * -OFFSET`
+    /// 落到 `.top(px)`（负方向上移）；下移收敛进场（toast）用 `(1.0 - delta) * OFFSET`（正方向下移）。
+    /// `OFFSET` 只给绝对量，方向由调用方按动画性质写。
+    pub mod offset {
+        /// 右键菜单进场上移（自主设计：纯滑入，从上方 10px 收敛——比图纸 4px 大，滑入看得见）。
+        pub const CTX_MENU: f32 = 10.;
+        /// exe / set 下拉进场上移（自主设计：纯滑入，从上方 10px 收敛）。
+        pub const DROPDOWN: f32 = 10.;
+        /// 编辑模态对话框进场上移（`.edit-dlg` translateY(-6px)）。
+        pub const MODAL: f32 = 6.;
+        /// ⋯ 弹卡本体进场上移（`.popover` translateY(-6px)）。
+        pub const POPOVER: f32 = 6.;
+        /// `?` 气泡进场下移收敛（`.qtip` translateY(3px)→0）。
+        pub const QTIP: f32 = 3.;
+        /// toast 进场下移收敛（`.toast` translateY(20px)→0）。
+        pub const TOAST: f32 = 20.;
+
+        // —— 自主设计的「存在感」转场位移（图纸无；故意比 my.html 的 3-6px 大，让动作看得见）——
+        /// 应用启动整体内容入场上浮（从下方 24px 浮到位）。
+        pub const APP_ENTER: f32 = 24.;
+        /// 页面切换：新页横向轻移入场（从右侧 28px 滑到位）。
+        pub const PAGE: f32 = 28.;
+        /// 表格行错落入场：每行从下方 14px 浮到位。
+        pub const ROW: f32 = 14.;
+        /// 居中模态对话框进场：从下方 24px 上滑就位，配合遮罩淡入，读作「淡入 + 上滑就位」。
+        /// 替代 gpui 无法实现的元素级 scale 缩放——卡片不能做 opacity（白卡透暗遮罩会「亮变暗」），
+        /// 故靠可见的上滑位移承载存在感（8px 太小看不出，24px 清晰但不跳脱）。
+        pub const MODAL_ENTER: f32 = 24.;
+    }
+
+    /// `cubic-bezier(p1x, p1y, p2x, p2y)` 缓动函数。控制点 P0=(0,0) P3=(1,1)。
+    ///
+    /// **精确实现**：给定动画进度 `x∈[0,1]`，先反求贝塞尔参数 `t` 使 `x(t)=x`（牛顿迭代 + 二分兜底），
+    /// 再算 `y(t)`。这与 CSS `cubic-bezier` 严格一致——区别于把 `t` 当参数直接算 `y` 的近似
+    /// （`x(t)≠t`，因控制点 x 分量拉伸了时间轴）。
+    ///
+    /// 返回 `impl Fn(f32)->f32`，供 `Animation::with_easing` 使用。逐帧管线（如 grip）用
+    /// [`ease_primary_value`] 避免每帧构造闭包。
+    pub fn cubic_bezier(p1x: f32, p1y: f32, p2x: f32, p2y: f32) -> impl Fn(f32) -> f32 + 'static {
+        move |x| sample_bezier(p1x, p1y, p2x, p2y, x)
+    }
+
+    /// design `--ease` = `cubic-bezier(.22, .61, .36, 1)`。减速进场/出场动效的默认曲线。
+    ///
+    /// 返回闭包供 `with_easing`；逐帧管线用 [`ease_primary_value`]。
+    pub fn ease_primary() -> impl Fn(f32) -> f32 + 'static {
+        cubic_bezier(0.22, 0.61, 0.36, 1.0)
+    }
+
+    /// [`ease_primary`] 的命名函数版 —— 直接 `ease_primary_value(t)` 返回缓动后的进度，
+    /// 无堆分配。**专供逐帧管线**（如 grip 列宽手柄的 `GripAnim::step` 每帧调用），
+    /// 避免 `ease_primary()(t)` 每帧构造闭包。`with_easing` 调用点仍用 `ease_primary()`。
+    pub fn ease_primary_value(t: f32) -> f32 {
+        sample_bezier(0.22, 0.61, 0.36, 1.0, t)
+    }
+
+    /// 「弹性回弹」缓动 —— 进度在接近终点时**轻微越过 1 再回落**（overshoot），
+    /// 制造现代 UI（Linear / Arc / Raycast）那种「弹一下到位」的存在感。
+    ///
+    /// 用于**强调出现**类动效（应用入场、行错落入场、模态对话框/卡片出现）。返回的进度可能 >1
+    /// （峰值约 1.06），调用方把它乘到位移上即可自然产生「冲过头再收」的回弹；用于 opacity
+    /// 时调用方应 `.clamp(0.0, 1.0)`（透明度不能 >1）。
+    ///
+    /// 实现：标准 back-ease-out（`1 + c3·(t-1)³ + c1·(t-1)²`，`c1=1.70158` 是 CSS/Penner
+    /// 通用回弹常数，这里用 `c1*0.6` 收敛 overshoot 幅度到温和的 ~6%，避免过于跳脱）。
+    pub fn ease_spring() -> impl Fn(f32) -> f32 + 'static {
+        move |t| spring_value(t)
+    }
+
+    /// [`ease_spring`] 的命名函数版（逐帧管线 / 直接取值用，无堆分配）。
+    pub fn spring_value(t: f32) -> f32 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        const C1: f32 = 1.70158 * 0.6; // 温和回弹：overshoot 峰值约 +6%
+        const C3: f32 = C1 + 1.0;
+        let p = t - 1.0;
+        1.0 + C3 * p * p * p + C1 * p * p
+    }
+
+    /// `cubic-bezier` 的核心采样：给定进度 `x`，反求 `t` 再算 `y`。
+    fn sample_bezier(p1x: f32, p1y: f32, p2x: f32, p2y: f32, x: f32) -> f32 {
+        // 边界 shortcut：P0/P3 端点精确。
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+
+        // 反求 t 使 x(t) = x。x(t) = 3(1-t)²t·p1x + 3(1-t)t²·p2x（P0.x=0、P3.x=1 消去）。
+        let t = solve_bezier_t(p1x, p2x, x);
+        // y(t) 同形：3(1-t)²t·p1y + 3(1-t)t²·p2y（P0.y=0、P3.y=1 消去）。
+        let one_t = 1.0 - t;
+        3.0 * one_t * one_t * t * p1y + 3.0 * one_t * t * t * p2y + t * t * t
+    }
+
+    /// 反求贝塞尔参数 `t` 使 `x(t) = target_x`。牛顿迭代（初值 `t=x`）+ 二分兜底。
+    fn solve_bezier_t(p1x: f32, p2x: f32, target_x: f32) -> f32 {
+        // f(t) = x(t) - target_x；f'(t) = 3(1-t)²·p1x + 6(1-t)t·(p2x-p1x) + 3t²·(1-p2x)
+        let x_of = |t: f32| -> f32 {
+            let one_t = 1.0 - t;
+            3.0 * one_t * one_t * t * p1x + 3.0 * one_t * t * t * p2x + t * t * t
+        };
+        let dx_of = |t: f32| -> f32 {
+            let one_t = 1.0 - t;
+            3.0 * one_t * one_t * p1x + 6.0 * one_t * t * (p2x - p1x) + 3.0 * t * t * (1.0 - p2x)
+        };
+
+        // 牛顿迭代（≤8 步）。
+        let mut t = target_x; // 初值：曲线接近线性时好初值
+        for _ in 0..8 {
+            let f = x_of(t) - target_x;
+            if f.abs() < 1e-6 {
+                return t.clamp(0.0, 1.0);
+            }
+            let d = dx_of(t);
+            if d.abs() < 1e-6 {
+                break; // 导数过小，转二分
+            }
+            t -= f / d;
+            if !(0.0..=1.0).contains(&t) {
+                break; // 越界，转二分
+            }
+        }
+
+        // 二分兜底（≤32 步）。
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        t = target_x;
+        for _ in 0..32 {
+            let f = x_of(t) - target_x;
+            if f.abs() < 1e-6 {
+                return t;
+            }
+            if f > 0.0 {
+                hi = t;
+            } else {
+                lo = t;
+            }
+            t = (lo + hi) * 0.5;
+        }
+        t
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `cubic-bezier(.22,.61,.36,1)` 在若干 x 的参考 y（独立渠道算得：牛顿几步 / 在线计算器）。
+        /// 这些值在实现时就地验证算法正确性。
+        fn ease_primary_ref(x: f32) -> f32 {
+            // 参考值表（x → y），用 cubic-bezier.com 对 .22,.61,.36,1 读数，容差 1e-3。
+            // 端点精确。
+            match x {
+                x if x <= 0.0 => 0.0,
+                x if x >= 1.0 => 1.0,
+                _ => {
+                    // 用一个独立朴素实现（二分反求 t）作参考，与被测的牛顿版交叉验证。
+                    // 朴素二分：不依赖牛顿，纯区间夹逼。
+                    let (p1x, p2x, p1y, p2y) = (0.22f32, 0.36f32, 0.61f32, 1.0f32);
+                    let mut lo = 0.0f32;
+                    let mut hi = 1.0f32;
+                    let mut t = x;
+                    for _ in 0..60 {
+                        let one_t = 1.0 - t;
+                        let xt = 3.0 * one_t * one_t * t * p1x + 3.0 * one_t * t * t * p2x + t * t * t;
+                        if (xt - x).abs() < 1e-7 {
+                            break;
+                        }
+                        if xt > x {
+                            hi = t;
+                        } else {
+                            lo = t;
+                        }
+                        t = (lo + hi) * 0.5;
+                    }
+                    let one_t = 1.0 - t;
+                    3.0 * one_t * one_t * t * p1y + 3.0 * one_t * t * t * p2y + t * t * t
+                }
+            }
+        }
+
+        #[test]
+        fn test_bezier_endpoints() {
+            let e = ease_primary();
+            assert!((e(0.0) - 0.0).abs() < 1e-6, "x=0 应 y=0");
+            assert!((e(1.0) - 1.0).abs() < 1e-6, "x=1 应 y=1");
+        }
+
+        #[test]
+        fn test_bezier_known_points() {
+            // 牛顿版（被测）vs 朴素二分参考版交叉验证，容差 1e-4。
+            let e = ease_primary();
+            for x in [0.1f32, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9] {
+                let got = e(x);
+                let want = ease_primary_ref(x);
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "x={x}: 牛顿版 {got} vs 参考 {want}, 差 {:.2e}",
+                    (got - want).abs()
+                );
+            }
+        }
+
+        #[test]
+        fn test_ease_primary_value_matches_closure() {
+            // ease_primary_value(t) 应与 ease_primary()(t) 一致。
+            for t in [0.0f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+                let a = ease_primary_value(t);
+                let b = ease_primary()(t);
+                assert!((a - b).abs() < 1e-6, "t={t}: value {a} vs closure {b}");
+            }
+        }
+
+        #[test]
+        fn test_bezier_monotonic() {
+            // --ease 单调递增减速曲线：y 随 x 单调增。
+            let e = ease_primary();
+            let mut prev = 0.0f32;
+            let mut i = 0;
+            while i <= 100 {
+                let x = i as f32 / 100.0;
+                let y = e(x);
+                assert!(y >= prev - 1e-6, "x={x} y={y} < prev {prev}, 非单调");
+                prev = y;
+                i += 1;
+            }
+            assert!((e(1.0) - 1.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn test_bezier_linear() {
+            // cubic-bezier(0,0,1,1) ≈ 恒等 y(x)=x，验证算法退化正确。
+            let e = cubic_bezier(0.0, 0.0, 1.0, 1.0);
+            for x in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+                assert!((e(x) - x).abs() < 1e-4, "线性曲线 x={x} 应 y≈{x}, got {}", e(x));
+            }
+        }
+    }
 }

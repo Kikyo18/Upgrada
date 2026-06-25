@@ -221,6 +221,9 @@ impl RenderOnce for Btn {
             .when(!disabled, |el| {
                 el.cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
+                    // 按下反馈：整体轻微压暗（opacity 0.82），制造「按实」的即时触感。
+                    // gpui 无元素级 scale，故用 opacity 模拟 my.html 里按钮 :active 的下沉感。
+                    .active(|s| s.opacity(0.82))
                     .when_some(self.on_click, |el, handler| el.on_click(handler))
             })
             // 调用方覆盖最后套用（w_full / 自定义 px / rounded_full / text 段已并入变体 fg+ts …）。

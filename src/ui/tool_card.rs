@@ -24,6 +24,7 @@
 //! 需要根据下方空间切换 .popover.up，gpui-component 可能不支持
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -35,7 +36,6 @@ use gpui_component::{
     switch::Switch,
     table::TableState,
     tag::Tag,
-    text::TextView,
     v_flex,
 };
 
@@ -43,15 +43,26 @@ use crate::core::models::{ReleaseInfo, TrackedTool};
 use crate::core::{github, source, version};
 use crate::ui::btn::btn;
 use crate::ui::help_hint::{ActiveHint, HelpHintHost, HelpHintPlacement, help_hint, tip_bubble};
-use crate::ui::tool_table::{Mode, ToolTableDelegate, show_release_notes};
+use crate::ui::style;
+use crate::ui::tool_table::{Mode, ToolTableDelegate, render_release_notes_body, show_release_notes};
 
-/// ⋯ 卡当前显示的面板（卡内多级切换；本轮无高度形变动画，直接按此渲染）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// ⋯ 卡当前显示的面板（卡内多级切换；P-001 横滑 + 高度形变）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CardPanel {
     Main,
     Versions,
     Notes,
     Edit,
+}
+
+/// 面板在多级栈里的层级（横滑方向由层级差决定）：Main=0，Versions/Notes=1（从 Main 进入）。
+/// Edit 不参与卡内横滑（走 `request_edit` 上提到居中模态对话框），给个高层级值即可（不会被横滑命中）。
+fn panel_level(p: CardPanel) -> u8 {
+    match p {
+        CardPanel::Main => 0,
+        CardPanel::Versions | CardPanel::Notes => 1,
+        CardPanel::Edit => 2,
+    }
 }
 
 /// releases 列表的懒加载状态（首次进入版本/日志面板时拉一次并缓存，省 GitHub 60/h 配额）。
@@ -92,10 +103,21 @@ pub struct ToolCard {
     notes_tag: Option<String>,
     /// 当前激活（hover 中）的 `?` 提示（即时悬停提示用；`None`=无）。
     active_hint: Option<ActiveHint>,
+    /// qtip 气泡进场动画序号：每次激活新提示 +1，作为 `with_animation` id 触发重播。
+    hint_seq: usize,
     /// 各 `?` 的窗口坐标 bounds（canvas 测量回写，用于把气泡置顶定位）。
     hint_bounds: HashMap<&'static str, Bounds<Pixels>>,
     /// 卡片自身的窗口坐标 bounds（卡片根 canvas 测量），用于把 `?` 的窗口坐标换算成卡内相对坐标。
     card_bounds: Option<Bounds<Pixels>>,
+    // —— P-001 多级滑动栈（面板切换横滑 + 高度形变）——
+    /// 面板切换动画序号：每次 `set_panel` +1，作为横滑/高度 `with_animation` id 触发重播。
+    panel_seq: usize,
+    /// 动画期间保留的「上一个面板」（双面板并排横移用）；动画结束由 Timer 清空。
+    prev_panel: Option<CardPanel>,
+    /// 是否正在播放面板切换动画（true 时渲染走双面板并排横移分支）。
+    panel_animating: bool,
+    /// 各面板内容自然高度（canvas 测量回写），高度形变从旧面板高过渡到新面板高。
+    panel_heights: HashMap<CardPanel, f32>,
 }
 
 impl HelpHintHost for ToolCard {
@@ -104,6 +126,11 @@ impl HelpHintHost for ToolCard {
     }
 
     fn set_active_hint(&mut self, hint: Option<ActiveHint>) {
+        // 新提示出现时 +1，作为气泡进场动画的 id 触发重播（不同 `?` key 之间、再次悬停同一 `?`
+        // 都重播）。隐藏（None）不必 +1（隐藏当前是瞬时，无出场动画）。
+        if hint.is_some() {
+            self.hint_seq = self.hint_seq.wrapping_add(1);
+        }
         self.active_hint = hint;
     }
 
@@ -134,9 +161,42 @@ impl ToolCard {
             releases: ReleasesState::NotLoaded,
             notes_tag: None,
             active_hint: None,
+            hint_seq: 0,
             hint_bounds: HashMap::new(),
             card_bounds: None,
+            panel_seq: 0,
+            prev_panel: None,
+            panel_animating: false,
+            panel_heights: HashMap::new(),
         }
+    }
+
+    /// 收口所有面板切换：记下旧面板（双面板横移用）、自增 seq 触发动画重播、置动画态，
+    /// 并 spawn 一个 `POP_TRACK` 后的清理定时器（到期且 seq 未被后续切换覆盖则收尾）。
+    fn set_panel(&mut self, to: CardPanel, cx: &mut Context<Self>) {
+        if self.panel == to {
+            return;
+        }
+        self.prev_panel = Some(self.panel);
+        self.panel = to;
+        self.panel_seq = self.panel_seq.wrapping_add(1);
+        self.panel_animating = true;
+        let my_seq = self.panel_seq;
+        cx.notify();
+        // 动画结束清理：到期若仍是这次切换（seq 未被覆盖）则退出动画态、丢弃旧面板。
+        // 横滑/高度两轴都用 POP_NAV；清理定时器与之对齐（+小余量），避免「动画已停在末帧、
+        // 但 panel_animating 仍为 true、还在渲染双面板容器」的错配窗口（曾导致收尾闪一下）。
+        cx.spawn(async move |this, cx| {
+            smol::Timer::after(style::motion::dur::POP_NAV + Duration::from_millis(30)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.panel_seq == my_seq {
+                    this.panel_animating = false;
+                    this.prev_panel = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 外层表格行发生编辑/探测后刷新卡片快照，避免 popover 显示旧名称或旧源。
@@ -255,7 +315,7 @@ impl ToolCard {
                     .bg(gpui::transparent_black())
                     .border_1()
                     .border_color(border)
-                    .text_size(px(11.))
+                    .text_size(px(style::font::LABEL))
                     .child(self.tool.source.kind_label()),
             )
             .child(div().flex_1())
@@ -264,7 +324,7 @@ impl ToolCard {
                     .items_center()
                     .gap_1()
                     .font_family(mono.clone())
-                    .text_sm()
+                    .text_size(px(style::font::BODY))
                     .child(div().text_color(muted).child(cur))
                     .when_some(target, |this, t| {
                         this.child(
@@ -294,7 +354,7 @@ impl ToolCard {
                 .justify_center()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .text_size(px(12.))
+                .text_size(px(style::font::SECONDARY))
                 .when(active, |s| {
                     s.bg(background)
                         .text_color(foreground)
@@ -363,7 +423,7 @@ impl ToolCard {
                                     .size(px(14.))
                                     .text_color(muted),
                             )
-                            .child(div().text_sm().child("更新前备份"))
+                            .child(div().text_size(px(style::font::BODY)).child("更新前备份"))
                             .child(help_hint(
                                 self,
                                 "backup",
@@ -398,7 +458,7 @@ impl ToolCard {
                                     .size(px(14.))
                                     .text_color(muted),
                             )
-                            .child(div().text_sm().child("测试版通道"))
+                            .child(div().text_size(px(style::font::BODY)).child("测试版通道"))
                             .child(beta_tag(cx))
                             .child(help_hint(
                                 self,
@@ -434,12 +494,12 @@ impl ToolCard {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(style::font::BODY))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(info)
                                         .child("这个工具还没有本地版本记录"),
                                 )
-                                .child(div().text_xs().text_color(muted).child(
+                                .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(
                                     "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
                                 ))
                                 .child(
@@ -531,12 +591,12 @@ impl ToolCard {
             .cursor_pointer()
             .hover(move |h| h.bg(hover_bg))
             .child(Icon::empty().path(icon).size(px(16.)).text_color(muted))
-            .child(div().flex_1().text_size(px(12.5)).child(label))
+            .child(div().flex_1().text_size(px(style::font::BODY)).child(label))
             .when_some(value, |this, v| {
                 this.child(
                     div()
                         .font_family(mono)
-                        .text_size(px(11.))
+                        .text_size(px(style::font::LABEL))
                         .text_color(faint)
                         .child(v),
                 )
@@ -551,8 +611,7 @@ impl ToolCard {
                 if matches!(to, CardPanel::Edit) {
                     this.request_edit(cx);
                 } else {
-                    this.panel = to;
-                    cx.notify();
+                    this.set_panel(to, cx);
                 }
             }))
     }
@@ -588,7 +647,7 @@ impl ToolCard {
             .gap_2()
             .child(self.back_button(cx))
             .child(div().font_weight(FontWeight::MEDIUM).child("选择版本"))
-            .child(div().text_xs().text_color(muted).child(sub));
+            .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(sub));
 
         let vtools = h_flex()
             .items_center()
@@ -599,7 +658,7 @@ impl ToolCard {
                     .size(px(14.))
                     .text_color(muted),
             )
-            .child(div().text_sm().child("含测试版"))
+            .child(div().text_size(px(style::font::BODY)).child("含测试版"))
             .child(div().flex_1())
             .child(
                 Switch::new("beta-toggle")
@@ -614,13 +673,13 @@ impl ToolCard {
         let list: AnyElement = match &self.releases {
             ReleasesState::NotLoaded | ReleasesState::Loading => div()
                 .p_2()
-                .text_sm()
+                .text_size(px(style::font::BODY))
                 .text_color(muted)
                 .child("加载版本中…")
                 .into_any_element(),
             ReleasesState::Err(e) => div()
                 .p_2()
-                .text_sm()
+                .text_size(px(style::font::BODY))
                 .text_color(danger)
                 .child(SharedString::from(format!("加载失败：{e}")))
                 .into_any_element(),
@@ -629,7 +688,7 @@ impl ToolCard {
                 if shown.is_empty() {
                     div()
                         .p_2()
-                        .text_sm()
+                        .text_size(px(style::font::BODY))
                         .text_color(muted)
                         .child("暂无版本")
                         .into_any_element()
@@ -713,7 +772,7 @@ impl ToolCard {
         // 右侧操作区。
         let actions: AnyElement = if is_current {
             div()
-                .text_xs()
+                .text_size(px(style::font::LABEL))
                 .text_color(muted)
                 .child("当前版本")
                 .into_any_element()
@@ -731,8 +790,7 @@ impl ToolCard {
                         .ghost()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.notes_tag = Some(tag_note.clone());
-                            this.panel = CardPanel::Notes;
-                            cx.notify();
+                            this.set_panel(CardPanel::Notes, cx);
                         })),
                 )
                 .child(
@@ -744,8 +802,7 @@ impl ToolCard {
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             // P-007: 只回填目标版本，不立即触发更新
                             this.target_tag = Some(tag_pick.clone());
-                            this.panel = CardPanel::Main;
-                            cx.notify();
+                            this.set_panel(CardPanel::Main, cx);
                         })),
                 )
                 .into_any_element()
@@ -769,13 +826,13 @@ impl ToolCard {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().font_family(mono).text_sm().child(tag))
+                            .child(div().font_family(mono).text_size(px(style::font::BODY)).child(tag))
                             .when_some(badge, |this, b| this.child(b)),
                     )
                     .when(!meta.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_xs()
+                                .text_size(px(style::font::LABEL))
                                 .text_color(muted)
                                 .child(SharedString::from(meta)),
                         )
@@ -785,7 +842,7 @@ impl ToolCard {
     }
 
     // ---------------- 更新日志面板 ----------------
-    fn render_notes(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
@@ -799,13 +856,13 @@ impl ToolCard {
         let body: AnyElement = match &self.releases {
             ReleasesState::NotLoaded | ReleasesState::Loading => div()
                 .p_2()
-                .text_sm()
+                .text_size(px(style::font::BODY))
                 .text_color(muted)
                 .child("加载更新日志中…")
                 .into_any_element(),
             ReleasesState::Err(e) => div()
                 .p_2()
-                .text_sm()
+                .text_size(px(style::font::BODY))
                 .text_color(danger)
                 .child(SharedString::from(format!("加载失败：{e}")))
                 .into_any_element(),
@@ -814,7 +871,7 @@ impl ToolCard {
                 if shown.is_empty() {
                     div()
                         .p_2()
-                        .text_sm()
+                        .text_size(px(style::font::BODY))
                         .text_color(muted)
                         .child("暂无更新日志")
                         .into_any_element()
@@ -866,14 +923,10 @@ impl ToolCard {
                     let title = sel
                         .map(|r| format!("{} {}", self.tool.name, r.tag_name))
                         .unwrap_or_default();
-                    let sel_tag = sel.map(|r| r.tag_name.clone()).unwrap_or_default();
-                    let body_text = sel
+                    let body_raw = sel
                         .and_then(|r| r.body.clone())
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "（无 release notes）".into());
-                    // GitHub notes 是 markdown，交给 TextView 解析；id 按选中 tag 区分。
-                    let md_id =
-                        SharedString::from(format!("card-notes/{}/{}", self.tool.name, sel_tag));
 
                     let notes = div()
                         .id("nbody")
@@ -888,11 +941,8 @@ impl ToolCard {
                                             .child(SharedString::from(title)),
                                     )
                                 })
-                                .child(
-                                    TextView::markdown(md_id, body_text, window, cx)
-                                        .w_full()
-                                        .selectable(true),
-                                ),
+                                // release notes 走扁平纯文本渲染（绕开 TextView::markdown 栈溢出）。
+                                .child(render_release_notes_body(&body_raw, cx)),
                         )
                         .overflow_y_scrollbar();
 
@@ -995,7 +1045,7 @@ impl ToolCard {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(style::font::LABEL))
                     .text_color(muted)
                     .child("完整字段、目标程序选择和资源匹配预览在编辑表单中处理。"),
             )
@@ -1022,8 +1072,7 @@ impl ToolCard {
             .h(px(26.))
             .p_0()
             .on_click(cx.listener(|this, _ev, _w, cx| {
-                this.panel = CardPanel::Main;
-                cx.notify();
+                this.set_panel(CardPanel::Main, cx);
             }))
     }
 }
@@ -1031,15 +1080,15 @@ impl ToolCard {
 impl Render for ToolCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 进入数据面板时懒加载 releases（已加载/加载中则跳过）。
-        if matches!(self.panel, CardPanel::Versions | CardPanel::Notes) {
+        // 动画期间旧面板若是数据面板也要懒加载，否则横移时旧面板空白。
+        if matches!(self.panel, CardPanel::Versions | CardPanel::Notes)
+            || matches!(self.prev_panel, Some(CardPanel::Versions | CardPanel::Notes))
+        {
             self.ensure_releases(cx);
         }
-        let content: AnyElement = match self.panel {
-            CardPanel::Main => self.render_main(window, cx),
-            CardPanel::Versions => self.render_versions(window, cx),
-            CardPanel::Notes => self.render_notes(window, cx),
-            CardPanel::Edit => self.render_edit_panel(window, cx),
-        };
+
+        // 面板主体：动画期间走「双面板并排横移 + 高度形变」，否则静态单面板。
+        let body = self.render_panel_stack(window, cx);
 
         // 卡片根：测量自身 bounds（供气泡换算相对坐标）+ 内容 + 置顶气泡（最后子元素）。
         // 气泡作为根的**最后一个子元素**，画在所有内容与其边框之上（gpui border 画在子元素之后，
@@ -1063,8 +1112,148 @@ impl Render for ToolCard {
                 .absolute()
                 .size_full(),
             )
-            .child(content)
+            .child(body)
             .children(self.render_active_tip(cx))
+    }
+}
+
+impl ToolCard {
+    /// 渲染单个面板内容（按 `panel` 分发）。`measure=true` 时在末尾挂一个高度测量 canvas，
+    /// 把该面板自然高度回写 `panel_heights`（高度形变的目标值来源）。
+    ///
+    /// **测高只在静态渲染时做**（`measure=true`）：横移动画期间容器高度被 animator 约束，
+    /// 此时测到的是被约束的高度而非自然高度，故双面板并排分支传 `measure=false` 不测。
+    fn render_panel(
+        &self,
+        panel: CardPanel,
+        measure: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content = match panel {
+            CardPanel::Main => self.render_main(window, cx),
+            CardPanel::Versions => self.render_versions(window, cx),
+            CardPanel::Notes => self.render_notes(cx),
+            CardPanel::Edit => self.render_edit_panel(window, cx),
+        };
+        if !measure {
+            return div().w(px(CARD_W)).child(content).into_any_element();
+        }
+        let entity = cx.entity();
+        div()
+            .relative()
+            .w(px(CARD_W))
+            .child(content)
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let h = f32::from(bounds.size.height);
+                        entity.update(cx, |c, cx| {
+                            if (c.panel_heights.get(&panel).copied().unwrap_or(0.0) - h).abs() > 0.5
+                            {
+                                c.panel_heights.insert(panel, h);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// 面板栈渲染：静态时只渲染当前面板（并经 `render_panel` 测高）；切换动画期间渲染
+    /// 新旧两面板绝对定位并排，外层容器同一 `delta` 双轴驱动——水平横移（`.pop-track` 等价）
+    /// + 高度形变（`.pop-nav` 等价）。
+    ///
+    /// **方向**：`panel_level`（Main=0 / Versions·Notes=1）之差 >0=进深层（新面板从右滑入）、
+    /// <0=返回（新面板从左滑入）、=0=同级（淡入，不横滑）。
+    ///
+    /// **高度**：从旧面板已测高过渡到新面板已测高（`panel_heights`）；末帧放开高度约束改自然高度
+    /// （同 `collapsible` 收敛手法），避免估值偏差裁切。任一侧未测到高度则跳过高度形变（只横滑）。
+    ///
+    /// **时长**：横滑与高度共用一个 animator（同一 `delta`），统一取 `dur::POP_NAV`(280ms)；
+    /// 偏离 my.html 横滑 300ms 仅 20ms，视觉无差，换取单 animator 的稳健（不必 `with_animations` 双轴）。
+    fn render_panel_stack(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.panel;
+        // 静态：只渲染当前面板（含测高 canvas）。
+        let Some(prev) = self.prev_panel.filter(|_| self.panel_animating) else {
+            return self.render_panel(current, true, window, cx);
+        };
+
+        let dir = panel_level(current) as i32 - panel_level(prev) as i32;
+        if dir == 0 {
+            // 同级切换（理论上不经此路径）：淡入，不横滑。
+            return self.render_panel(current, true, window, cx);
+        }
+        let w = CARD_W;
+        // 新面板进入侧：dir>0（进深层）从右(+w)入；dir<0（返回）从左(-w)入。
+        let enter_from = dir.signum() as f32 * w;
+
+        // 双面板横移期间不挂测高 canvas（容器高度被动画约束，测不到自然高度）。
+        let prev_panel = self.render_panel(prev, false, window, cx);
+        let cur_panel = self.render_panel(current, false, window, cx);
+
+        // 高度形变：旧→新已测高；任一缺失则不约束高度（只横滑）。
+        let prev_h = self.panel_heights.get(&prev).copied();
+        let cur_h = self.panel_heights.get(&current).copied();
+        let seq = self.panel_seq;
+
+        // 结构关键（修复「滑到弹卡外」的 bug）：
+        // - **外层** = 固定裁剪视口：`relative + w + overflow_hidden`，**自身不位移**，
+        //   高度形变挂在它身上（让弹卡整体高度过渡，但水平位置钉死）。
+        //   之前的 bug 是把 `.left()` 动画挂在这一层 → 整个视口连同裁剪框一起平移 ±CARD_W
+        //   滑出弹卡边界。
+        // - **内层轨道** = `.left()` 横移挂这里：它在固定视口内左右滑，溢出被外层裁掉，
+        //   呈现「旧面板滑出、新面板滑入」，绝不越出弹卡。
+        // 内层轨道：先装好两个并排面板，**最后**接横移动画（`with_animation` 返回
+        // `AnimationElement` 不能再 `.child()`，故 child 必须在 animation 之前）。
+        let track = div()
+            .relative()
+            .w(px(w))
+            .h_full()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(-enter_from))
+                    .w(px(w))
+                    .child(prev_panel),
+            )
+            .child(div().absolute().top_0().left_0().w(px(w)).child(cur_panel))
+            .with_animation(
+                ("pop-stack-x", seq),
+                Animation::new(style::motion::dur::POP_NAV)
+                    .with_easing(style::motion::ease_primary()),
+                move |this, delta| this.left(px(enter_from * (1.0 - delta))),
+            );
+
+        // 外层固定裁剪视口：先装内层轨道，**最后**接高度形变动画（理由同上）。
+        div()
+            .relative()
+            .w(px(w))
+            .overflow_hidden()
+            .child(track)
+            .with_animation(
+                ("pop-stack-h", seq),
+                Animation::new(style::motion::dur::POP_NAV)
+                    .with_easing(style::motion::ease_primary()),
+                move |this, delta| {
+                    // 仅高度形变（垂直）：旧→新已测高全程插值（delta=1 时正好= cur_h）。
+                    // ⚠️ 不在末帧放开高度约束：双面板都是 absolute 定位、自然高度≈0，一旦放开
+                    // 容器会瞬间塌成 0 高再被静态渲染接管 → 「动画完成闪一下」。全程钉死插值高度，
+                    // 末帧精确等于目标高，交接给静态渲染时高度连续、无跳变。
+                    match (prev_h, cur_h) {
+                        (Some(ph), Some(ch)) => {
+                            this.h(px(ph + (ch - ph) * delta)).overflow_hidden()
+                        }
+                        _ => this,
+                    }
+                },
+            )
+            .into_any_element()
     }
 }
 
@@ -1089,12 +1278,25 @@ impl ToolCard {
         let left = left.clamp(0.0, (card_w - BUBBLE_W).max(0.0));
         // 垂直：气泡底贴在 `?` 上方约 5px，向上展开（高度自适应，用 bottom inset 定位）。
         let bottom = (card_h - (rel_y - 5.0)).max(0.0);
+        // 进场（对齐 my.html `.qtip transition .14s`）：淡入 + 上移 QTIP(3px) 收敛，
+        // id 含 hint_seq → 每次悬停（含切换不同 `?`）重播。出场当前瞬时（hover 离开即 None），
+        // 与「hover 底色无缓动」同属接受差异。
+        let seq = self.hint_seq;
         Some(
             div()
                 .absolute()
                 .left(px(left))
                 .bottom(px(bottom))
                 .child(tip_bubble(hint.text, cx))
+                .with_animation(
+                    ("qtip-in", seq),
+                    Animation::new(style::motion::dur::QTIP)
+                        .with_easing(style::motion::ease_primary()),
+                    move |this, delta| {
+                        this.opacity(delta)
+                            .bottom(px(bottom - (1.0 - delta) * style::motion::offset::QTIP))
+                    },
+                )
                 .into_any_element(),
         )
     }
@@ -1108,7 +1310,7 @@ fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -
         .child(
             div()
                 .w(px(64.))
-                .text_xs()
+                .text_size(px(style::font::LABEL))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -1116,7 +1318,7 @@ fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -
             div()
                 .flex_1()
                 .truncate()
-                .text_sm()
+                .text_size(px(style::font::BODY))
                 .font_family(theme.mono_font_family.clone())
                 .child(value),
         )
@@ -1139,18 +1341,18 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-/// my.html `.tag-mini`：10px / padding 1·6 / radius 10 / 600 字重 / 语义浅底（soft_tint）。
+/// my.html `.tag-mini`：9px / padding .5·4 / radius 7 / 600 字重 / 语义浅底（soft_tint）。
 /// 统一 BETA / 最新稳定 / 当前 / 当前·最新 四种徽标——避免各处用 `Tag` 变体导致尺寸不齐，
 /// 且语义浅底走 [`style::soft_tint`]，根治暗色下 magenta_light 浅底 + magenta 浅字糊成一团的坑。
 fn tag_mini(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
     let tint = crate::ui::style::soft_tint(color);
     div()
         .flex_shrink_0()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(10.))
+        .px(px(4.))
+        .py(px(0.5))
+        .rounded(px(7.))
         .bg(tint.bg)
-        .text_size(px(10.))
+        .text_size(px(style::font::TAG))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tint.fg)
         .child(label.into())

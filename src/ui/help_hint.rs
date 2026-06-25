@@ -10,6 +10,7 @@
 //! 故本控件**只渲染 `?` 钮并测量其 bounds**（canvas 回写宿主），气泡交由宿主（⋯ 卡）作为
 //! **卡片根最后一个子元素**渲染（见 `tool_card`），从而画在所有内容与边框之上。
 
+use crate::ui::style;
 use gpui::*;
 use gpui_component::{ActiveTheme, h_flex};
 
@@ -76,7 +77,7 @@ where
         .rounded_full()
         .border_1()
         .border_color(border)
-        .text_size(px(10.))
+        .text_size(px(style::font::BADGE))
         .font_weight(FontWeight::BOLD)
         .text_color(muted)
         .cursor_pointer()
@@ -126,7 +127,7 @@ pub fn tip_bubble(text: &'static str, cx: &App) -> impl IntoElement {
         .bg(theme.foreground)
         .text_color(theme.background)
         .shadow_md()
-        .text_size(px(11.5))
+        .text_size(px(style::font::TIP))
         .line_height(relative(1.5))
         .child(text)
 }
