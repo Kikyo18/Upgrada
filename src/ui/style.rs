@@ -268,6 +268,9 @@ pub mod motion {
         /// 居中模态对话框进场（遮罩淡入 + 卡片上滑就位，模拟「淡入缩放」就位感；稳重不跳脱）。
         /// 240ms：纯减速曲线、配合可见的上滑位移，进场看得清又不拖沓。
         pub const MODAL_ENTER: Duration = Duration::from_millis(240);
+        /// 编辑/添加模态「柔和淡入 + 错峰」进场（方案 E）：卡片趁背景亮时淡入、遮罩后压暗。
+        /// 440ms：明显放慢，让柔和淡入充分铺展、登场从容；错峰比例不变。
+        pub const MODAL_FADE: Duration = Duration::from_millis(440);
     }
 
     /// 进场位移量（px）—— 对应 `my.html` 各进场动效的 `translateY`。
