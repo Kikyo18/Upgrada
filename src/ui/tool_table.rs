@@ -5,9 +5,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
     ActiveTheme, Icon, Sizable, WindowExt,
-    button::{Button, ButtonVariants},
     h_flex,
-    popover::Popover,
     progress::Progress,
     scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
@@ -84,8 +82,15 @@ pub struct ToolTableDelegate {
     config_path: PathBuf,
     /// 待处理的编辑行索引（用于从右键菜单传递到 AppView）
     pub(crate) pending_edit_idx: Option<usize>,
-    /// 当前打开的三点 Popover 行。Popover 用受控 open 状态，跨视图动作才能主动关闭它。
+    /// 当前打开的 ⋯ 弹卡所在行。自绘浮层（弃 gpui-component Popover）后，开关全由本字段控制：
+    /// kebab 按钮点击翻转它、外点/动作关闭它，渲染时据它决定是否在根层叠出弹卡浮层。
     pub(crate) active_popover_row: Option<usize>,
+    /// 各行 kebab 按钮的窗口坐标 bounds（canvas 静默回写，与 `rows` 同序、append-only 下稳定）。
+    /// 自绘弹卡浮层据此锚定到 kebab 右上角（类 gpui-component Popover 记录 `trigger_bounds`）。
+    /// 用 map 而非 Vec：删行/重排时不必维护并行长度，缺失则该行尚未测得（不叠浮层）。
+    pub(crate) kebab_bounds: std::collections::HashMap<usize, Bounds<Pixels>>,
+    /// 弹卡进场动画序号：每次打开弹卡 +1，作为 `with_animation` id 触发重播（同 ctx 菜单手法）。
+    pub(crate) popover_seq: usize,
     /// 当前打开的自定义右键菜单（行号 + 光标处窗口坐标）。
     /// C-001：路线 B 自绘表格后，右键菜单也自绘——my.html 的 230px 三列网格 ctxmenu。
     pub(crate) ctx_menu: Option<CtxMenu>,
@@ -203,6 +208,8 @@ impl ToolTableDelegate {
             config_path,
             pending_edit_idx: None,
             active_popover_row: None,
+            kebab_bounds: std::collections::HashMap::new(),
+            popover_seq: 0,
             ctx_menu: None,
             col_w: style::table::COL_W.to_vec(),
             dragging_col: None,
@@ -457,6 +464,8 @@ impl ToolTableDelegate {
         // 命中态指向的行已失效，清掉避免悬空高亮 / 误开菜单。
         self.active_popover_row = None;
         self.ctx_menu = None;
+        // kebab bounds 的键（行索引）删行后整体错位，直接清空——canvas 下一帧会按新索引重测。
+        self.kebab_bounds.clear();
         cx.notify();
 
         // 从配置删除并保存（按源身份 + 安装目录匹配，与持久化快照同口径）。
@@ -951,13 +960,17 @@ impl ToolTableDelegate {
                     .into_any_element()
             }
             5 => {
-                // ⋯ 高级卡（有状态子视图 Entity<ToolCard>）+ 快捷按钮（空闲行显示「检查」，其他行显示「更新」）。
+                // ⋯ 高级卡 + 快捷按钮（空闲行显示「检查」，其他行显示「更新」）。
+                // 弹卡已自绘化（弃 gpui-component Popover）：kebab 只是个自绘图标钮，
+                // 点击翻转 `active_popover_row`、canvas 静默回写按钮 bounds 供浮层锚定；
+                // 浮层本体在 app 根层由 `AppView::render_popover_overlay` 据状态叠出。
                 let is_idle = matches!(row.status, ToolStatus::Idle);
                 let is_avail = matches!(row.status, ToolStatus::UpdateAvailable);
-                // Popover 内容只渲染该行的卡克隆；卡自持状态、点击经自身 cx.listener 生效。
-                let card = self.cards.get(row_ix).cloned();
-                let is_popover = self.active_popover_row == Some(row_ix);
-                let table_view = cx.entity().clone();
+                let is_active = self.active_popover_row == Some(row_ix);
+                let theme = cx.theme();
+                let kebab_hover = theme.secondary;
+                let kebab_active = theme.secondary_hover;
+                let table_entity = cx.entity();
 
                 h_flex()
                     .gap_1()
@@ -972,35 +985,62 @@ impl ToolTableDelegate {
                                 this.delegate_mut().trigger(row_ix, mode, None, window, cx);
                             })),
                     )
-                    .when_some(card, |this, card| {
-                        this.child(
-                            Popover::new(("popover", row_ix))
-                                .open(is_popover)
-                                .trigger(
-                                    // T-003: kebab 改为 28x28 SVG 图标按钮（dots.svg）。
-                                    Button::new(("kebab", row_ix))
-                                        .ghost()
-                                        .icon(Icon::empty().path("icons/dots.svg"))
-                                        .w(px(28.))
-                                        .h(px(28.))
-                                        .p_0()
-                                        .rounded(px(8.)),
+                    .child(
+                        // 自绘 kebab：28×28 ghost 图标钮（对齐 my.html `.kebab`）。开着时常驻
+                        // active 底，与浮层呼应。canvas 子元素静默回写本钮窗口 bounds（不 notify，
+                        // 避免回流；点开时上一帧已测得，浮层即可锚定）。
+                        div()
+                            .id(("kebab", row_ix))
+                            .relative()
+                            .flex_shrink_0()
+                            .size(px(style::dims::CONTROL_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(style::radius::MD))
+                            .cursor_pointer()
+                            .when(is_active, |k| k.bg(kebab_active))
+                            .when(!is_active, |k| k.hover(move |s| s.bg(kebab_hover)))
+                            .child(
+                                Icon::empty()
+                                    .path("icons/dots.svg")
+                                    .size(px(style::dims::ICON_SM)),
+                            )
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        table_entity.update(cx, |t, _| {
+                                            t.delegate_mut().kebab_bounds.insert(row_ix, bounds);
+                                        });
+                                    },
+                                    |_, _, _, _| {},
                                 )
-                                .on_open_change(move |open, _window, cx| {
-                                    table_view.update(cx, |table, cx| {
-                                        let delegate = table.delegate_mut();
-                                        if *open {
-                                            delegate.active_popover_row = Some(row_ix);
-                                        } else if delegate.active_popover_row == Some(row_ix) {
-                                            delegate.active_popover_row = None;
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .content(move |_state, _window, _cx| card.clone())
-                                .shadow_lg(), // Phase 6: 卡片阴影
-                        )
-                    })
+                                .absolute()
+                                .size_full(),
+                            )
+                            // mouse_down 翻转弹卡开关。用 mouse_down（非 click）以便 stop_propagation，
+                            // 避免冒泡到根层捕获层把刚开的浮层立即关掉（同右键菜单本体的处理）。
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |t, _ev, _w, cx| {
+                                    // 用**渲染期快照** `is_active`（move 进闭包）判 toggle，而非读实时
+                                    // `active_popover_row`——根层全屏捕获层绘制在表格之上、冒泡时先 fire
+                                    // 其 `close_popover` 把实时状态改成 None，kebab 随后再读就会误判「已关」
+                                    // 又重开（同钮永远关不掉）。锚定渲染那一刻的 is_active 后，无论捕获层与
+                                    // kebab 谁先 fire，命中「开着的钮」都收敛为关。这正是 gpui Popover 的
+                                    // 「force set open」套路（popover.rs 注释明说此竞态）。
+                                    let d = t.delegate_mut();
+                                    if is_active {
+                                        d.active_popover_row = None;
+                                    } else {
+                                        d.popover_seq = d.popover_seq.wrapping_add(1);
+                                        d.active_popover_row = Some(row_ix);
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
+                    )
                     .into_any_element()
             }
             _ => div().into_any_element(),
@@ -1013,6 +1053,59 @@ impl ToolTableDelegate {
             self.ctx_menu = None;
             cx.notify();
         }
+    }
+
+    /// 关闭当前打开的 ⋯ 弹卡（外点 / 动作触发）。
+    pub fn close_popover(&mut self, cx: &mut Context<TableState<Self>>) {
+        if self.active_popover_row.is_some() {
+            self.active_popover_row = None;
+            cx.notify();
+        }
+    }
+
+    /// 自绘 ⋯ 弹卡浮层本体（对齐 my.html `.popover`：320 定宽、`r-lg`(12) 圆角、border + shadow-3、**无外壳 padding**）。
+    ///
+    /// 弃 gpui-component `Popover` 后由此自绘外壳——它强制把内容套进 `popover_style().p_3()`
+    /// （8px 圆角 + 13px 内距），content 闭包够不到外层、做不出设计稿的 12px 圆角。
+    /// **不复制那层 13px 外缘 padding**：设计稿 `.popover{width:320px;overflow:hidden}` 自身无 padding，
+    /// 留白由各分区**贴边自带内边距**承担（`.phead` 11/13、`.pseg` 11/13/12、`.pbody` 3/13/6、
+    /// `.pmenu` 6）。故外壳只给 bg/border/圆角/阴影/裁剪；卡内 `render_main` 各分区补贴边 padding、
+    /// 根容器去掉 `gap`（区间靠分区自身 padding + border，非外部 gap）。卡内横滑栈的 `CARD_W` 固定宽
+    /// 是卡内部几何、在外壳里正好撑满 320。
+    /// 返回 None=无打开的弹卡。锚定坐标由 [`popover_anchor`] 提供，定位在 `AppView` 根层完成。
+    pub fn render_popover_card(&mut self, cx: &mut Context<TableState<Self>>) -> Option<AnyElement> {
+        let row_ix = self.active_popover_row?;
+        let card = self.cards.get(row_ix)?.clone();
+        let theme = cx.theme();
+        Some(
+            div()
+                .w(px(style::dims::CARD_W))
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(style::radius::LG))
+                .shadow_lg()
+                .overflow_hidden()
+                // 吞掉卡内 mouse_down，避免冒泡到根层捕获层把自己关掉（同右键菜单本体）。
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 当前打开弹卡的锚点：kebab 按钮窗口 bounds（浮层据此锚到其下方右对齐 / 上翻）。
+    /// 无打开弹卡或该行 kebab 尚未测得 bounds 时返回 None。
+    pub fn popover_anchor(&self) -> Option<Bounds<Pixels>> {
+        let row_ix = self.active_popover_row?;
+        self.kebab_bounds.get(&row_ix).copied()
+    }
+
+    /// 当前打开弹卡的已测高度（卡 `ToolCard` 自身 canvas 测得，窗口坐标系）。
+    /// 供浮层判方向：kebab 下方放不下整卡时上翻。卡未测得高度（从未开过）时返回 None，
+    /// 调用方退回「下展」（首开那一帧无高度，下展是安全默认；测到后下一帧即修正）。
+    pub fn popover_card_height(&self, cx: &App) -> Option<f32> {
+        let row_ix = self.active_popover_row?;
+        self.cards.get(row_ix).and_then(|card| card.read(cx).measured_height())
     }
 
     /// C-001：自绘右键上下文菜单（对齐 my.html `.ctxmenu`：标题头 + 三列网格项 + 危险项红 hover）。

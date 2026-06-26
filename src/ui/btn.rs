@@ -23,6 +23,7 @@
 //! 这些经 `refine_style` 在最后套用，**覆盖**控件默认值（如源段控 pill 改 `rounded_full`）。
 //! `.map()` / `.when()` 来自 `FluentBuilder`（`#[derive(IntoElement)]` 自动获得）。
 
+use crate::ui::style;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{ActiveTheme, Icon, StyledExt, h_flex};
@@ -208,12 +209,12 @@ impl RenderOnce for Btn {
             .justify_center()
             .px(px(px_x))
             .py(px(px_y))
-            .rounded(px(8.)) // --r-md
+            .rounded(px(style::radius::MD)) // --r-md
             .border_1()
             .border_color(border_color)
             .bg(bg)
             .when_some(self.icon, |el, path| {
-                el.child(Icon::empty().path(path).size(px(14.)))
+                el.child(Icon::empty().path(path).size(px(style::dims::ICON_XS)))
             })
             .when_some(self.label, |el, label| el.child(label))
             // 禁用：半透明、不可点；否则 hover 变底 + 接 click。

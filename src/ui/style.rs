@@ -99,6 +99,12 @@ pub mod dims {
     pub const RAIL_W: f32 = 88.;
     /// 导航条目宽 / 高（HTML `.navitem` 64×60，本项目取 64 高便于 pill 对齐）。
     pub const NAV_ITEM_W: f32 = 64.;
+    /// 导航条目高度（取 64，与 `NAV_ITEM_W` 同值便于 pill 居中对齐）。
+    pub const NAV_ITEM_H: f32 = 64.;
+    /// 导航条目之间的纵向间距。`NAV_ITEM_H + NAV_GAP` 即相邻项中心间距（pill 滑动步进）。
+    pub const NAV_GAP: f32 = 8.;
+    /// 左侧 Logo 圆角方块边长。
+    pub const LOGO_BOX: f32 = 48.;
 }
 
 /// 圆角刻度 —— 对齐 HTML 的 `--r-sm/md/lg/xl`。

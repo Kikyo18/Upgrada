@@ -73,8 +73,8 @@ enum ReleasesState {
     Err(String),
 }
 
-/// 卡固定宽度（对齐设计稿 320px）。
-const CARD_W: f32 = 320.;
+/// 卡固定宽度（对齐设计稿 320px）。数值真相源在 `style::dims::CARD_W`（避免平行定义漂移）。
+const CARD_W: f32 = style::dims::CARD_W;
 /// 版本/日志面板滚动区高度上限。
 const SCROLL_MAX_H: f32 = 268.;
 /// 版本/日志面板展示的最近条数上限。
@@ -210,6 +210,12 @@ impl ToolCard {
         self.row_ix = row_ix;
     }
 
+    /// 卡片已测得的高度（窗口坐标 canvas 回写，见 `card_bounds`）。供自绘浮层判定上/下展方向：
+    /// kebab 下方空间不足以容纳整卡时上翻。卡尚未渲染过（首开前一帧）则 None。
+    pub fn measured_height(&self) -> Option<f32> {
+        self.card_bounds.map(|b| f32::from(b.size.height))
+    }
+
     /// 首次进入版本/日志面板时拉一次 releases 并缓存。
     fn ensure_releases(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.releases, ReleasesState::NotLoaded) {
@@ -288,12 +294,12 @@ impl ToolCard {
         let muted = theme.muted_foreground;
         let info = theme.info;
         let border = theme.border;
-        let radius = theme.radius;
         let row_border = theme.table_row_border;
         let mode_check = self.mode_check;
         let is_unchecked = self.tool.current_tag.is_none() && self.tool.current_version.is_none();
 
-        // 标题行：名称 + 源 chip + 版本态（当前 →? 目标）。
+        // `.phead`：名称 + 源 chip + 版本态（当前 →? 目标）。贴边 11/13 padding + 底分隔线，
+        // gap 9（spec .phead{gap:9px;padding:11px 13px;border-bottom:1px dotted?}）。
         // 当前版本优先 release tag，缺失时回退本地探测版本（D-001）。
         let cur = self.tool.display_version().unwrap_or_else(|| "—".into());
         let target = self
@@ -302,10 +308,16 @@ impl ToolCard {
             .filter(|t| self.tool.current_tag.as_deref() != Some(t.as_str()));
         let header = h_flex()
             .items_center()
-            .gap_2()
+            .gap(px(9.))
+            .px(px(13.))
+            .py(px(11.))
+            .border_b_1()
+            .border_color(row_border)
             .child(
                 div()
-                    .font_weight(FontWeight::MEDIUM)
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(style::font::BODY))
                     .child(self.tool.name.clone()),
             )
             .child(
@@ -322,22 +334,25 @@ impl ToolCard {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(6.))
                     .font_family(mono.clone())
-                    .text_size(px(style::font::BODY))
+                    // spec `.vp` 11px(LABEL)，与右键菜单头同元素一致（原误用 BODY 12.5）。
+                    .text_size(px(style::font::LABEL))
+                    .flex_shrink_0()
                     .child(div().text_color(muted).child(cur))
                     .when_some(target, |this, t| {
                         this.child(
                             Icon::empty()
                                 .path("icons/arrow.svg")
-                                .size(px(12.))
+                                .size(px(style::dims::ICON_XS))
                                 .text_color(muted),
                         )
-                        .child(div().text_color(info).child(t))
+                        .child(div().text_color(info).font_weight(FontWeight::SEMIBOLD).child(t))
                     }),
             );
 
-        // 段控（下载并安装 / 仅检查）+ ? 提示。
+        // `.pseg`：段控（下载并安装 / 仅检查）+ ? 提示。贴边 padding 11/13/12、内 `.seg-row`
+        // 是 seg2(flex_1) + qmark 并排（spec gap:8px）。
         // P-004: 灰槽白底激活块——激活段 background 实底 + shadow_sm + foreground 文字，
         // 未激活段透明 + muted 文字；整体 12px。用 div 自绘以贴合 .seg2 视觉。
         let seg_button = |id: &'static str,
@@ -348,11 +363,11 @@ impl ToolCard {
             h_flex()
                 .id(id)
                 .flex_1()
-                .h(px(28.))
-                .gap_1()
+                .h(px(style::dims::CONTROL_SM))
+                .gap(px(5.))
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
+                .rounded(px(style::radius::SM))
                 .cursor_pointer()
                 .text_size(px(style::font::SECONDARY))
                 .when(active, |s| {
@@ -362,7 +377,7 @@ impl ToolCard {
                         .shadow_sm()
                 })
                 .when(!active, |s| s.text_color(muted))
-                .child(Icon::empty().path(icon).size(px(13.)))
+                .child(Icon::empty().path(icon).size(px(style::dims::ICON_XS)))
                 .child(label)
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     this.mode_check = check;
@@ -370,7 +385,11 @@ impl ToolCard {
                 }))
         };
         let seg = h_flex()
-            .gap_2()
+            // `.pseg` 上下 11、上下偏 12；内 `.seg-row` gap 8
+            .px(px(13.))
+            .pt(px(11.))
+            .pb(px(12.))
+            .gap(px(8.))
             .items_center()
             .child(
                 h_flex()
@@ -406,24 +425,35 @@ impl ToolCard {
                 cx,
             ));
 
-        // 两个开关（备份 / 测试版通道）。
+        // `.pbody`：两个开关行（备份 / 测试版通道）。贴边 padding 3/13/6；每行 `.swrow` 自带
+        // padding 8px 0、第二行 `border-top`，故父容器不设 gap（间距由 swrow 自身 padding 承担）。
+        // `.swrow .h`：12.5px / 字重 500 / gap 7（图标 + 标题 + BETA + ?）。
         let switches = v_flex()
-            .gap_2()
+            // `.pbody` padding 3px 13px 6px。
+            .px(px(13.))
+            .pt(px(3.))
+            .pb(px(6.))
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .py(px(8.))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(7.))
                             .child(
                                 Icon::empty()
                                     .path("icons/save.svg")
-                                    .size(px(14.))
+                                    .size(px(style::dims::ICON_XS))
                                     .text_color(muted),
                             )
-                            .child(div().text_size(px(style::font::BODY)).child("更新前备份"))
+                            .child(
+                                div()
+                                    .text_size(px(style::font::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("更新前备份"),
+                            )
                             .child(help_hint(
                                 self,
                                 "backup",
@@ -447,18 +477,23 @@ impl ToolCard {
                     .justify_between()
                     .border_t_1()
                     .border_color(row_border)
-                    .pt_2()
+                    .py(px(8.))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(7.))
                             .child(
                                 Icon::empty()
                                     .path("icons/flask.svg")
-                                    .size(px(14.))
+                                    .size(px(style::dims::ICON_XS))
                                     .text_color(muted),
                             )
-                            .child(div().text_size(px(style::font::BODY)).child("测试版通道"))
+                            .child(
+                                div()
+                                    .text_size(px(style::font::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("测试版通道"),
+                            )
                             .child(beta_tag(cx))
                             .child(help_hint(
                                 self,
@@ -476,58 +511,15 @@ impl ToolCard {
                     ))),
             );
 
-        // 导航项（选择版本 / 查看更新日志）。
+        // `.pmenu`：导航项（选择版本 / 查看更新日志 / 编辑…）。贴边 padding 6、顶分隔线；
+        // 各 `.pm-item` 自带 padding 9/8，父容器不设 gap（spec `.pmenu` 无 gap）。
+        // 「未检查」空态引导块**不在此**（逻辑上不是菜单项），见下方 `unchecked_hint`。
         let target_text = self.target_tag.clone().unwrap_or_else(|| "最新".into());
         let menu = v_flex()
-            .gap_1()
-            .when(is_unchecked, |this| {
-                let tint = crate::ui::style::soft_tint(info);
-                this.child(
-                    div()
-                        .p_3()
-                        .rounded(radius)
-                        .bg(tint.bg)
-                        .border_1()
-                        .border_color(tint.border)
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(style::font::BODY))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(info)
-                                        .child("这个工具还没有本地版本记录"),
-                                )
-                                .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(
-                                    "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
-                                ))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(
-                                            btn("idle-check")
-                                                .sm()
-                                                .primary()
-                                                .label("检查更新")
-                                                .icon("icons/refresh.svg")
-                                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                                    this.run_trigger(Mode::Check, None, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            btn("idle-probe")
-                                                .sm()
-                                                .label("检测本地")
-                                                .icon("icons/search.svg")
-                                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                                    this.run_local_probe(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-                )
-            })
+            .px(px(6.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(row_border)
             .child(self.nav_item(
                 "nav-versions",
                 "icons/clock.svg",
@@ -553,16 +545,72 @@ impl ToolCard {
                 cx,
             ));
 
-        // 对齐 my.html `panelMain`：段控 + 开关 + 导航项，**无底部执行按钮**。
-        // 执行入口在行内快捷按钮（检查/更新）与右键菜单；⋯ 卡主面板只配置意图。
-        v_flex()
-            .w(px(CARD_W))
-            .gap_3()
-            .child(header)
-            .child(seg)
-            .child(switches)
-            .child(menu)
-            .into_any_element()
+        // 「未检查」空态引导块：项目自主设计（设计稿无），逻辑上是「引导用户先检查/探测」而非
+        // 菜单项，故作**独立分区**挨在 `.pbody`（switches）与 `.pmenu`（menu）之间——自己带 `p_3`
+        // 软底、不进 pmenu（否则会叠 pmenu 的 padding6 + border_t、左右上下边距与 nav_item 不齐）。
+        // 仅 `is_unchecked`（无当前版本也无探测版本）时渲染。
+        let unchecked_hint = if is_unchecked {
+            let tint = crate::ui::style::soft_tint(info);
+            Some(
+                div()
+                    .px(px(13.))
+                    .py(px(11.))
+                    .bg(tint.bg)
+                    .border_1()
+                    .border_color(tint.border)
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(style::font::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(info)
+                                    .child("这个工具还没有本地版本记录"),
+                            )
+                            .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(
+                                "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        btn("idle-check")
+                                            .sm()
+                                            .primary()
+                                            .label("检查更新")
+                                            .icon("icons/refresh.svg")
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.run_trigger(Mode::Check, None, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        btn("idle-probe")
+                                            .sm()
+                                            .label("检测本地")
+                                            .icon("icons/search.svg")
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.run_local_probe(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        // 对齐 my.html `panelMain` / `.panel`：无 gap——各分区 `.phead/.pseg/.pbody/.pmenu` 贴边自
+        // 带 padding、区间隔靠它们各自的 padding + border（phead/pmenu 各有 border 分隔线、
+        // pseg/pbody 靠自身 padding 衔接），**根容器不设 gap** 否则会叠双层间距、与设计稿不符。
+        // 执行入口在行内快捷按钮（检查/更新）与右键菜单；⋯ 卡主面板只配置意图，无底部执行按钮。
+        // 空态引导块（unchecked_hint）挨在 pbody 与 pmenu 之间，自带软底分区。
+        let mut root = v_flex().w(px(CARD_W)).child(header).child(seg).child(switches);
+        if let Some(hint) = unchecked_hint {
+            root = root.child(hint);
+        }
+        root.child(menu).into_any_element()
     }
 
     /// 主菜单的一个导航项：图标 + 文案 +（值）+ chevR，点击切到子面板。
@@ -590,7 +638,7 @@ impl ToolCard {
             .rounded_md()
             .cursor_pointer()
             .hover(move |h| h.bg(hover_bg))
-            .child(Icon::empty().path(icon).size(px(16.)).text_color(muted))
+            .child(Icon::empty().path(icon).size(px(style::dims::ICON_SM)).text_color(muted))
             .child(div().flex_1().text_size(px(style::font::BODY)).child(label))
             .when_some(value, |this, v| {
                 this.child(
@@ -604,7 +652,7 @@ impl ToolCard {
             .child(
                 Icon::empty()
                     .path("icons/chevR.svg")
-                    .size(px(16.))
+                    .size(px(style::dims::ICON_SM))
                     .text_color(faint),
             )
             .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -621,6 +669,7 @@ impl ToolCard {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let faint = crate::ui::style::faint(theme);
         let mono = theme.mono_font_family.clone();
 
         // 预解析：最新稳定 tag + 过滤后要展示的若干条。
@@ -647,7 +696,13 @@ impl ToolCard {
             .gap_2()
             .child(self.back_button(cx))
             .child(div().font_weight(FontWeight::MEDIUM).child("选择版本"))
-            .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(sub));
+            // spec `.phead .sub`：第三级 faint（不是 muted，别塌缩一层）。
+            .child(
+                div()
+                    .text_size(px(style::font::LABEL))
+                    .text_color(faint)
+                    .child(sub),
+            );
 
         let vtools = h_flex()
             .items_center()
@@ -655,10 +710,11 @@ impl ToolCard {
             .child(
                 Icon::empty()
                     .path("icons/flask.svg")
-                    .size(px(14.))
+                    .size(px(style::dims::ICON_XS))
                     .text_color(muted),
             )
-            .child(div().text_size(px(style::font::BODY)).child("含测试版"))
+            // spec `.vtools`：11.5px(TIP) + muted。
+            .child(div().text_size(px(style::font::TIP)).text_color(muted).child("含测试版"))
             .child(div().flex_1())
             .child(
                 Switch::new("beta-toggle")
@@ -826,14 +882,20 @@ impl ToolCard {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().font_family(mono).text_size(px(style::font::BODY)).child(tag))
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(style::font::BODY))
+                                    .child(tag),
+                            )
                             .when_some(badge, |this, b| this.child(b)),
                     )
                     .when(!meta.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_size(px(style::font::LABEL))
-                                .text_color(muted)
+                                .text_size(px(style::font::MICRO))
+                                .text_color(crate::ui::style::faint(theme))
                                 .child(SharedString::from(meta)),
                         )
                     }),

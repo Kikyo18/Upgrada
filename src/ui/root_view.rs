@@ -169,9 +169,8 @@ impl Page {
 
 /// 导航项固定高度 + 项间距，二者之和即「相邻两项的中心间距」，
 /// 高亮 pill 的 y 坐标 = 页序号 × `NAV_STRIDE`，无需手量行高。
-const NAV_ITEM_H: f32 = 64.;
-const NAV_GAP: f32 = 8.;
-const NAV_STRIDE: f32 = NAV_ITEM_H + NAV_GAP;
+/// 数值真相源在 `style::dims`（避免与之平行定义而漂移）。
+const NAV_STRIDE: f32 = style::dims::NAV_ITEM_H + style::dims::NAV_GAP;
 
 pub struct AppView {
     config: crate::core::models::AppConfig,
@@ -675,7 +674,7 @@ impl AppView {
                     .gap(px(6.))
                     .px(px(12.))
                     .py(px(6.))
-                    .rounded(px(20.))
+                    .rounded(px(style::radius::PILL))
                     .border_1()
                     .text_size(px(style::font::SECONDARY))
                     .cursor_pointer()
@@ -748,7 +747,7 @@ impl AppView {
                 // 撑过 max_h、底部按钮被挤出窗口（这正是「按钮没了 / 内容溢出」的根因）。
                 // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
                 v_flex()
-                    .w(px(540.)) // E-003: 从 560px 改为 540px
+                    .w(px(style::dims::MODAL_W)) // E-003: 对齐 .edit-dlg 540px
                     .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
                     .bg(bg)
                     .rounded(radius_lg)
@@ -1007,15 +1006,14 @@ impl AppView {
                 let tint = style::soft_tint(info);
                 this.child(
                     div()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(6.))
+                        .p_2()
+                        .rounded(theme.radius)
                         .bg(tint.bg)
                         .border_1()
                         .border_color(tint.border)
                         .child(
                             h_flex()
-                                .gap_1p5()
+                                .gap_2()
                                 .items_center()
                                 .child(
                                     Icon::empty()
@@ -1045,6 +1043,7 @@ impl AppView {
                             .child(
                                 Icon::empty()
                                     .path("icons/file.svg")
+                                    .size(px(style::dims::ICON_SM))
                                     .text_color(theme.muted_foreground),
                             )
                             .child(
@@ -1068,7 +1067,7 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Icon::empty().path("icons/file.svg"))
+                            .child(Icon::empty().path("icons/file.svg").size(px(style::dims::ICON_SM)))
                             .child(
                                 v_flex()
                                     .gap_0p5()
@@ -1142,7 +1141,7 @@ impl AppView {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(Icon::empty().path("icons/file.svg"))
+                                    .child(Icon::empty().path("icons/file.svg").size(px(style::dims::ICON_SM)))
                                     .when_some(selected, |this, exe| {
                                         this.child(
                                             v_flex()
@@ -1226,11 +1225,11 @@ impl AppView {
                                             .w_full()
                                             .gap_2()
                                             .items_center()
-                                            .child(div().w(px(16.)).when(is_selected, |this| {
+                                            .child(div().w(px(style::dims::ICON_SM)).when(is_selected, |this| {
                                                 this.child(
                                                     Icon::empty()
                                                         .path("icons/check.svg")
-                                                        .size(px(14.))
+                                                        .size(px(style::dims::ICON_XS))
                                                         .text_color(theme.primary),
                                                 )
                                             }))
@@ -1413,6 +1412,52 @@ impl AppView {
     /// 渲染更新源段控。
     fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
+        let border = theme.border;
+        let bg = theme.background;
+        let muted = theme.muted_foreground;
+        let warn = style::soft_tint(theme.warning);
+
+        // E-017: 5 个源 pill。**与设置页角标段控 `badge_seg` 是 my.html 同一个 `.esrc` 类**
+        // （`#editSrc` / `#badgeSeg` 共用），故两者样式应完全一致，基准即 `.esrc`：
+        // gap5 / 按钮 12px + 1px border + bg=background + muted 字 / hover 描边 muted /
+        // `.on` primary 实底+白字+MEDIUM+primary 描边 / `.soon` opacity.5 + warning 软底「即将」。
+        // 目前仅 GitHub 接通（激活），其余标「即将」占位、非交互。
+        let pill = move |label: &'static str, active: bool, soon: bool| {
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(style::radius::PILL))
+                .border_1()
+                .text_size(px(style::font::SECONDARY))
+                .map(|p| {
+                    if active {
+                        p.bg(primary)
+                            .text_color(primary_fg)
+                            .border_color(primary)
+                            .font_weight(FontWeight::MEDIUM)
+                    } else {
+                        p.bg(bg).text_color(muted).border_color(border)
+                    }
+                })
+                // `.soon`：占位项半透明（不可点暗示），「即将」角标 warning 软底（对齐 `.esrc .soon::after`）。
+                .when(soon, |p| p.opacity(0.5))
+                .child(label)
+                .when(soon, |p| {
+                    p.child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(style::font::TAG))
+                            .rounded(px(style::radius::SM))
+                            .bg(warn.bg)
+                            .text_color(warn.fg)
+                            .child("即将"),
+                    )
+                })
+        };
 
         v_flex()
             .gap_1()
@@ -1426,101 +1471,15 @@ impl AppView {
                     ),
             )
             .child(
-                // E-017: 5个独立pill按钮，非GitHub标记"即将"
+                // gap5：对齐 `.esrc{gap:5px}`（与 badge_seg 一致）。
                 h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("src-github")
-                            .label("GitHub")
-                            .primary()
-                            .rounded(px(16.))
-                            .px(px(14.))
-                            .py(px(6.)),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(6.))
-                            .rounded(px(16.))
-                            .bg(theme.secondary)
-                            .text_color(theme.muted_foreground)
-                            .text_size(px(style::font::STRONG))
-                            .child(
-                                h_flex().gap_1().items_center().child("GitLab").child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .text_size(px(style::font::TAG))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .text_color(theme.muted_foreground)
-                                        .child("即将"),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(6.))
-                            .rounded(px(16.))
-                            .bg(theme.secondary)
-                            .text_color(theme.muted_foreground)
-                            .text_size(px(style::font::STRONG))
-                            .child(
-                                h_flex().gap_1().items_center().child("Gitee").child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .text_size(px(style::font::TAG))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .text_color(theme.muted_foreground)
-                                        .child("即将"),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(6.))
-                            .rounded(px(16.))
-                            .bg(theme.secondary)
-                            .text_color(theme.muted_foreground)
-                            .text_size(px(style::font::STRONG))
-                            .child(
-                                h_flex().gap_1().items_center().child("网站").child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .text_size(px(style::font::TAG))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .text_color(theme.muted_foreground)
-                                        .child("即将"),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(6.))
-                            .rounded(px(16.))
-                            .bg(theme.secondary)
-                            .text_color(theme.muted_foreground)
-                            .text_size(px(style::font::STRONG))
-                            .child(
-                                h_flex().gap_1().items_center().child("手动").child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .text_size(px(style::font::TAG))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .text_color(theme.muted_foreground)
-                                        .child("即将"),
-                                ),
-                            ),
-                    ),
+                    .gap(px(5.))
+                    .flex_wrap()
+                    .child(pill("GitHub", true, false))
+                    .child(pill("GitLab", false, true))
+                    .child(pill("Gitee", false, true))
+                    .child(pill("网站", false, true))
+                    .child(pill("手动", false, true)),
             )
     }
 
@@ -1665,7 +1624,7 @@ impl AppView {
                                             .child(
                                                 Icon::empty()
                                                     .path("icons/flask.svg")
-                                                    .size(px(16.))
+                                                    .size(px(style::dims::ICON_SM))
                                                     .text_color(muted),
                                             )
                                             .child(
@@ -2194,7 +2153,7 @@ impl AppView {
             .absolute()
             .left_0()
             .right_0()
-            .h(px(NAV_ITEM_H))
+            .h(px(style::dims::NAV_ITEM_H))
             .rounded(theme.radius_lg)
             .bg(accent)
             .with_animation(
@@ -2205,7 +2164,7 @@ impl AppView {
 
         v_flex()
             .h_full()
-            .w(px(88.))
+            .w(px(style::dims::RAIL_W))
             .flex_shrink_0()
             .items_center()
             .gap_2()
@@ -2216,9 +2175,9 @@ impl AppView {
             // Logo 块：深色圆角方块 + 反色图标。
             .child(
                 div()
-                    .size(px(48.))
+                    .size(px(style::dims::LOGO_BOX))
                     .mb_2()
-                    .rounded(px(14.))
+                    .rounded(px(style::radius::XL))
                     .bg(logo_bg)
                     .text_color(logo_fg)
                     .flex()
@@ -2227,7 +2186,7 @@ impl AppView {
                     .child(
                         Icon::empty()
                             .path("icons/logo.svg")
-                            .size(px(26.))
+                            .size(px(style::dims::ICON_LOGO))
                             .text_color(logo_fg),
                     ),
             )
@@ -2235,8 +2194,8 @@ impl AppView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(64.))
-                    .gap(px(NAV_GAP))
+                    .w(px(style::dims::NAV_ITEM_W))
+                    .gap(px(style::dims::NAV_GAP))
                     .child(pill)
                     .child(self.nav_item(Page::Tools, "icons/home.svg", "工具", update_count, cx))
                     .child(self.nav_item(Page::Library, "icons/library.svg", "库", 0, cx))
@@ -2267,7 +2226,7 @@ impl AppView {
             .id(label)
             .relative()
             .w_full()
-            .h(px(NAV_ITEM_H))
+            .h(px(style::dims::NAV_ITEM_H))
             .items_center()
             .justify_center()
             .gap_1()
@@ -2277,7 +2236,7 @@ impl AppView {
             .when(active, |this| this.font_weight(FontWeight::MEDIUM))
             .when(!active, |this| this.hover(|h| h.bg(accent.opacity(0.25))))
             // 图标。
-            .child(Icon::empty().path(icon_path).size(px(24.)).text_color(fg))
+            .child(Icon::empty().path(icon_path).size(px(style::dims::ICON_NAV)).text_color(fg))
             .child(div().text_size(px(style::font::SECONDARY)).child(label))
             // 角标（外形随 `config.badge_style` 切换：sat 卫星浮标 / square 方形 / dot 圆点，
             // 对齐 my.html `html[data-badge=...] .badge`）。navitem 已 relative()，角标 absolute
@@ -2369,12 +2328,12 @@ impl AppView {
                         // G-004: 主题切换改为 30x30 图标按钮
                         div()
                             .id("theme-toggle")
-                            .w(px(30.))
-                            .h(px(30.))
+                            .w(px(style::dims::CONTROL_MD))
+                            .h(px(style::dims::CONTROL_MD))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.))
+                            .rounded(px(style::radius::MD))
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().secondary))
                             .child(
@@ -2384,7 +2343,7 @@ impl AppView {
                                     } else {
                                         "icons/moon.svg"
                                     })
-                                    .size(px(16.)),
+                                    .size(px(style::dims::ICON_SM)),
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2582,7 +2541,7 @@ impl AppView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::empty().path("icons/folder.svg").size(px(16.))),
+                                    .child(Icon::empty().path("icons/folder.svg").size(px(style::dims::ICON_SM))),
                             )
                             .child(name),
                     )
@@ -3036,6 +2995,96 @@ fn render_asset_preview(
 }
 
 impl AppView {
+    /// 在 app 根层叠出自绘 ⋯ 弹卡浮层（弃 gpui-component Popover 后的替代）。
+    ///
+    /// 结构：全屏捕获层（外点关闭）+ `deferred(anchored())` 把卡锚到 kebab 按钮。
+    /// - **方向（手算，非 gpui 自动翻角）**：先比对 kebab 下方剩余空间与卡高。够 → 下展，
+    ///   卡右上角锚 kebab 右下角（对齐 my.html `.popover{top:36px;right:0}`）；不够 → 上翻，
+    ///   卡右下角锚 kebab 右上角（卡底贴按钮顶、真正在按钮**上方**展开，对齐 `.popover.up`）。
+    ///   **不**用 gpui `anchored()` 默认的 `SwitchAnchor` 自动翻角——它翻角时复用同一锚点，
+    ///   上翻后卡底会贴 kebab **底**而非顶、盖住按钮（已验证的坑）。故手选锚角 + `snap` 只防溢出。
+    /// - **进场**：淡入被否（不透明卡透背景会「亮变暗」，同右键菜单/模态原则），改用滑动收敛
+    ///   （`POPOVER` 时长 + `offset::POPOVER` 位移：下展从上滑落、上翻从下滑起），动画 id 含
+    ///   `popover_seq` → 每次开卡重播。
+    ///
+    /// 返回 None=无打开弹卡或该行 kebab 尚未测得 bounds → 不叠层。
+    fn render_popover_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let anchor = self.table.read(cx).delegate().popover_anchor()?;
+        let seq = self.table.read(cx).delegate().popover_seq;
+        let card_h = self.table.read(cx).delegate().popover_card_height(cx);
+        let card = self
+            .table
+            .update(cx, |t, cx| t.delegate_mut().render_popover_card(cx))?;
+
+        // 方向：kebab 下方剩余空间能否放下卡（留 8px 余量）。高度未测得（首开）→ 默认下展。
+        // viewport 是窗口逻辑像素尺寸；anchor 是 kebab 的窗口坐标 bounds。
+        let viewport_h = f32::from(window.viewport_size().height);
+        const MARGIN: f32 = 8.;
+        let space_below = viewport_h - f32::from(anchor.bottom()) - MARGIN;
+        let open_up = match card_h {
+            Some(h) => space_below < h,
+            None => false, // 高度未知：保守下展（首开下一帧测得后若需上翻会自动归位）
+        };
+
+        // 手选锚角 + 锚点：下展=卡右上角贴 kebab 右下角；上翻=卡右下角贴 kebab 右上角。
+        let (corner, anchor_pos) = if open_up {
+            (Corner::BottomRight, anchor.top_right())
+        } else {
+            (Corner::TopRight, anchor.bottom_right())
+        };
+        // 进场位移方向：下展从上方收敛下滑（-offset→0）；上翻从下方收敛上滑（+offset→0）。
+        let enter_sign = if open_up { 1.0 } else { -1.0 };
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                // 全屏捕获层：左/右键点空白处 → 关弹卡。
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.table.update(cx, |t, cx| t.delegate_mut().close_popover(cx));
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.table.update(cx, |t, cx| t.delegate_mut().close_popover(cx));
+                    }),
+                )
+                .child(
+                    deferred(
+                        // 手选锚角（见函数头注），`snap_to_window_with_margin` 仅防左右/越界溢出，
+                        // 不自动翻角（避免 SwitchAnchor 上翻盖住 kebab 的坑）。
+                        anchored()
+                            .anchor(corner)
+                            .position(anchor_pos)
+                            .snap_to_window_with_margin(px(MARGIN))
+                            .child(
+                                // relative：`top` 只做绘制位移、不扰动 anchored 用于定位的布局测量。
+                                div().relative().child(card).with_animation(
+                                    ("popover-in", seq),
+                                    Animation::new(style::motion::dur::POPOVER)
+                                        .with_easing(style::motion::ease_primary()),
+                                    move |this, delta| {
+                                        // 不透明卡不做 opacity 淡入，只做位移收敛。
+                                        this.top(px(
+                                            (1.0 - delta) * enter_sign * style::motion::offset::POPOVER,
+                                        ))
+                                    },
+                                ),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// C-001：在 app 根层叠出自绘右键菜单。包含一个全屏「外点关闭」捕获层 + 按光标定位的菜单。
     ///
     /// 菜单本体由 `ToolTableDelegate::render_ctx_menu` 生成（带行内动作接线），这里只负责
@@ -3186,6 +3235,7 @@ impl Render for AppView {
             .when(self.show_edit_modal, |root| {
                 root.child(self.render_edit_modal(window, cx))
             })
+            .children(self.render_popover_overlay(window, cx))
             .children(self.render_ctx_menu_overlay(window, cx))
             // 自绘底部居中 toast（E-027，取代主动 push_notification）。
             .when_some(self.toast.clone(), |root, toast| {
