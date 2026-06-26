@@ -116,8 +116,13 @@ pub struct ToolCard {
     panel_seq: usize,
     /// 动画期间保留的「上一个面板」（双面板并排横移用）；动画结束由 Timer 清空。
     prev_panel: Option<CardPanel>,
-    /// 是否正在播放面板切换动画（true 时渲染走双面板并排横移分支）。
+    /// 是否正在播放面板切换动画（true 时渲染走双面板横移分支）。
     panel_animating: bool,
+    /// 本次切换是否启用高度形变（渐进增强）。在 `set_panel` 时冻结：仅当两端面板高度
+    /// **都已测得**才为 true。冻结而非每帧实时判断，是为了杜绝「动画中途才测到目标高度、
+    /// 形变半途接管 → 高度跳变」——首切（目标未测过）走 false（瞬时定高、只横滑），
+    /// 再次进入（已测过）走 true（平滑形变）。
+    panel_morph: bool,
     /// 各面板内容自然高度（canvas 测量回写），高度形变从旧面板高过渡到新面板高。
     panel_heights: HashMap<CardPanel, f32>,
 }
@@ -179,6 +184,7 @@ impl ToolCard {
             panel_seq: 0,
             prev_panel: None,
             panel_animating: false,
+            panel_morph: false,
             panel_heights: HashMap::new(),
         }
     }
@@ -189,10 +195,16 @@ impl ToolCard {
         if self.panel == to {
             return;
         }
-        self.prev_panel = Some(self.panel);
+        let from = self.panel;
+        self.prev_panel = Some(from);
         self.panel = to;
         self.panel_seq = self.panel_seq.wrapping_add(1);
         self.panel_animating = true;
+        // 高度形变（渐进增强）的开关在此**冻结**：仅当两端面板高度都已测得才启用。
+        // 冻结而非每帧实时判断，杜绝「动画途中目标面板首次被测到、形变半途接管 → 高度跳变」。
+        // 首切（目标从未测过）走 false：瞬时定高、只横滑（用户确认的取舍）；再次进入走 true：平滑形变。
+        self.panel_morph =
+            self.panel_heights.contains_key(&from) && self.panel_heights.contains_key(&to);
         let my_seq = self.panel_seq;
         cx.notify();
         // 动画结束清理：到期若仍是这次切换（seq 未被覆盖）则退出动画态、丢弃旧面板。
@@ -1204,8 +1216,10 @@ impl ToolCard {
     /// 渲染单个面板内容（按 `panel` 分发）。`measure=true` 时在末尾挂一个高度测量 canvas，
     /// 把该面板自然高度回写 `panel_heights`（高度形变的目标值来源）。
     ///
-    /// **测高只在静态渲染时做**（`measure=true`）：横移动画期间容器高度被 animator 约束，
-    /// 此时测到的是被约束的高度而非自然高度，故双面板并排分支传 `measure=false` 不测。
+    /// **谁测高**：静态渲染的当前面板、以及切换动画里的 **incoming（目标）面板** 都传
+    /// `measure=true`——incoming 在正常流内、`.left()` 只位移绘制不扰动布局，测得的仍是自然高度，
+    /// 故首切就能把目标高度记进 `panel_heights`，下次进入即可升级为平滑形变。
+    /// **outgoing（旧）面板** 走 `absolute` 叠加、不参与高度，传 `measure=false` 不测。
     fn render_panel(
         &self,
         panel: CardPanel,
@@ -1247,18 +1261,27 @@ impl ToolCard {
             .into_any_element()
     }
 
-    /// 面板栈渲染：静态时只渲染当前面板（并经 `render_panel` 测高）；切换动画期间渲染
-    /// 新旧两面板绝对定位并排，外层容器同一 `delta` 双轴驱动——水平横移（`.pop-track` 等价）
-    /// + 高度形变（`.pop-nav` 等价）。
+    /// 面板栈渲染：静态时只渲染当前面板（并经 `render_panel` 测高）；切换动画期间叠两面板做
+    /// 横滑（`.pop-track` 等价）+ 可选高度形变（`.pop-nav` 等价）。
+    ///
+    /// **结构（关键，根治「首切塌 0 高度猛弹」）**：incoming（目标）面板放进**正常流**撑起容器
+    /// 高度，outgoing（旧）面板走 `absolute` 叠在其上——故容器高度恒等于目标面板自然高度，
+    /// 与「目标高度是否已测得」无关，**结构上永不塌 0**。这与旧实现的本质差别：旧版两面板都
+    /// `absolute`、容器靠 `h_full` 取被动画约束的高度，一旦缺测高 fallback 不设高度就塌成 0。
+    ///
+    /// **横滑**：两面板各自挂同一 `delta` 的 `.left()`——incoming 从 `enter_from`(±w) 滑到 0、
+    /// outgoing 从 0 滑到 `-enter_from`，外层 `overflow_hidden` 裁掉滑出部分。incoming 在流内、
+    /// `.left()` 只位移绘制不扰动布局测量，故 `measure=true` 仍测得自然高度（见 `render_panel`）。
+    ///
+    /// **高度形变（渐进增强）**：仅当本次切换 `panel_morph=true`（在 `set_panel` 冻结：两端高度
+    /// 都已测得）才插值约束容器高度；否则不约束、由流内 incoming 面板瞬时定到目标高（首切走此路，
+    /// 只横滑不形变——用户选定行为）。冻结而非每帧实时判断，杜绝「动画中途才测到目标高、形变半途
+    /// 接管 → 跳变」。
     ///
     /// **方向**：`panel_level`（Main=0 / Versions·Notes=1）之差 >0=进深层（新面板从右滑入）、
-    /// <0=返回（新面板从左滑入）、=0=同级（淡入，不横滑）。
+    /// <0=返回（新面板从左滑入）、=0=同级（不横滑，直接静态）。
     ///
-    /// **高度**：从旧面板已测高过渡到新面板已测高（`panel_heights`）；末帧放开高度约束改自然高度
-    /// （同 `collapsible` 收敛手法），避免估值偏差裁切。任一侧未测到高度则跳过高度形变（只横滑）。
-    ///
-    /// **时长**：横滑与高度共用一个 animator（同一 `delta`），统一取 `dur::POP_NAV`(280ms)；
-    /// 偏离 my.html 横滑 300ms 仅 20ms，视觉无差，换取单 animator 的稳健（不必 `with_animations` 双轴）。
+    /// **时长**：统一取 `dur::POP_NAV`(280ms)，偏离 my.html 横滑 300ms 仅 20ms，视觉无差。
     fn render_panel_stack(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let current = self.panel;
         // 静态：只渲染当前面板（含测高 canvas）。
@@ -1268,75 +1291,74 @@ impl ToolCard {
 
         let dir = panel_level(current) as i32 - panel_level(prev) as i32;
         if dir == 0 {
-            // 同级切换（理论上不经此路径）：淡入，不横滑。
+            // 同级切换（理论上不经此路径）：直接静态，不横滑。
             return self.render_panel(current, true, window, cx);
         }
         let w = CARD_W;
         // 新面板进入侧：dir>0（进深层）从右(+w)入；dir<0（返回）从左(-w)入。
         let enter_from = dir.signum() as f32 * w;
-
-        // 双面板横移期间不挂测高 canvas（容器高度被动画约束，测不到自然高度）。
-        let prev_panel = self.render_panel(prev, false, window, cx);
-        let cur_panel = self.render_panel(current, false, window, cx);
-
-        // 高度形变：旧→新已测高；任一缺失则不约束高度（只横滑）。
-        let prev_h = self.panel_heights.get(&prev).copied();
-        let cur_h = self.panel_heights.get(&current).copied();
         let seq = self.panel_seq;
 
-        // 结构关键（修复「滑到弹卡外」的 bug）：
-        // - **外层** = 固定裁剪视口：`relative + w + overflow_hidden`，**自身不位移**，
-        //   高度形变挂在它身上（让弹卡整体高度过渡，但水平位置钉死）。
-        //   之前的 bug 是把 `.left()` 动画挂在这一层 → 整个视口连同裁剪框一起平移 ±CARD_W
-        //   滑出弹卡边界。
-        // - **内层轨道** = `.left()` 横移挂这里：它在固定视口内左右滑，溢出被外层裁掉，
-        //   呈现「旧面板滑出、新面板滑入」，绝不越出弹卡。
-        // 内层轨道：先装好两个并排面板，**最后**接横移动画（`with_animation` 返回
-        // `AnimationElement` 不能再 `.child()`，故 child 必须在 animation 之前）。
-        let track = div()
+        // incoming（目标）面板：在正常流内、`measure=true` 撑起容器高度并测高（首切即记目标高，
+        // 下次进入升级为平滑形变）。outgoing（旧）面板：absolute 叠加、不测高。
+        let cur_panel = self.render_panel(current, true, window, cx);
+        let prev_panel = self.render_panel(prev, false, window, cx);
+
+        // 高度形变（渐进增强）：仅 panel_morph 时插值约束高度；否则不约束（流内 incoming 瞬时定高）。
+        let morph = self.panel_morph;
+        let prev_h = self.panel_heights.get(&prev).copied();
+        let cur_h = self.panel_heights.get(&current).copied();
+
+        // incoming：流内，横滑 enter_from→0。relative + `.left()` 只位移绘制，不扰动布局测量。
+        let cur_layer = div()
             .relative()
             .w(px(w))
-            .h_full()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(-enter_from))
-                    .w(px(w))
-                    .child(prev_panel),
-            )
-            .child(div().absolute().top_0().left_0().w(px(w)).child(cur_panel))
+            .child(cur_panel)
             .with_animation(
-                ("pop-stack-x", seq),
+                ("pop-stack-cur", seq),
                 Animation::new(style::motion::dur::POP_NAV)
                     .with_easing(style::motion::ease_primary()),
                 move |this, delta| this.left(px(enter_from * (1.0 - delta))),
             );
 
-        // 外层固定裁剪视口：先装内层轨道，**最后**接高度形变动画（理由同上）。
-        div()
+        // outgoing：absolute 叠在 incoming 之上，横滑 0→-enter_from（与 incoming 同向同速错开一个身位）。
+        let prev_layer = div()
+            .absolute()
+            .top_0()
+            .w(px(w))
+            .child(prev_panel)
+            .with_animation(
+                ("pop-stack-prev", seq),
+                Animation::new(style::motion::dur::POP_NAV)
+                    .with_easing(style::motion::ease_primary()),
+                move |this, delta| this.left(px(-enter_from * delta)),
+            );
+
+        // 外层裁剪视口：装 incoming（流内、定高）+ outgoing（absolute 叠加）。
+        // 高度形变开启时，最后接高度动画把容器从 prev_h 插值到 cur_h；否则容器高度自然 = incoming 高。
+        let viewport = div()
             .relative()
             .w(px(w))
             .overflow_hidden()
-            .child(track)
-            .with_animation(
-                ("pop-stack-h", seq),
-                Animation::new(style::motion::dur::POP_NAV)
-                    .with_easing(style::motion::ease_primary()),
-                move |this, delta| {
-                    // 仅高度形变（垂直）：旧→新已测高全程插值（delta=1 时正好= cur_h）。
-                    // ⚠️ 不在末帧放开高度约束：双面板都是 absolute 定位、自然高度≈0，一旦放开
-                    // 容器会瞬间塌成 0 高再被静态渲染接管 → 「动画完成闪一下」。全程钉死插值高度，
-                    // 末帧精确等于目标高，交接给静态渲染时高度连续、无跳变。
-                    match (prev_h, cur_h) {
-                        (Some(ph), Some(ch)) => {
-                            this.h(px(ph + (ch - ph) * delta)).overflow_hidden()
-                        }
-                        _ => this,
-                    }
-                },
-            )
-            .into_any_element()
+            .child(cur_layer)
+            .child(prev_layer);
+
+        if morph && let (Some(ph), Some(ch)) = (prev_h, cur_h) {
+            viewport
+                .with_animation(
+                    ("pop-stack-h", seq),
+                    Animation::new(style::motion::dur::POP_NAV)
+                        .with_easing(style::motion::ease_primary()),
+                    move |this, delta| {
+                        // 全程钉死插值高度（delta=1 时精确 = cur_h），与流内 incoming 自然高度一致，
+                        // 交接给静态渲染时高度连续、无跳变。
+                        this.h(px(ph + (ch - ph) * delta))
+                    },
+                )
+                .into_any_element()
+        } else {
+            viewport.into_any_element()
+        }
     }
 }
 
