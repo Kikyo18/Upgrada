@@ -670,6 +670,7 @@ impl ToolCard {
         let muted = theme.muted_foreground;
         let danger = theme.danger;
         let faint = crate::ui::style::faint(theme);
+        let row_border = theme.table_row_border;
         let mono = theme.mono_font_family.clone();
 
         // 预解析：最新稳定 tag + 过滤后要展示的若干条。
@@ -691,41 +692,41 @@ impl ToolCard {
             ReleasesState::Err(_) => "加载失败".into(),
         };
 
-        let header = h_flex()
-            .items_center()
-            .gap_2()
-            .child(self.back_button(cx))
-            .child(div().font_weight(FontWeight::MEDIUM).child("选择版本"))
-            // spec `.phead .sub`：第三级 faint（不是 muted，别塌缩一层）。
-            .child(
-                div()
-                    .text_size(px(style::font::LABEL))
-                    .text_color(faint)
-                    .child(sub),
-            );
+        // `.phead`：返回键 + 标题（13px / 600）+ 副标题（11px faint）。
+        // 先构造 back 再用 cx 算 head：`back_button` 返回的 `impl IntoElement` 捕获 cx 借用，
+        // 与 `panel_phead` 内部取 theme 冲突，故 helper 改吃已算好的 row_border/faint、不碰 cx。
+        let back = self.back_button(cx);
+        let header = panel_phead(back, Some(("选择版本", Some(sub))), row_border, faint);
 
+        // `.vtools`：含测试版 + 开关。11.5px muted，开关 `margin-left:auto`（用 flex_1 推右），
+        // 底分隔线把工具行与版本列表切开。
         let vtools = h_flex()
             .items_center()
-            .gap_1p5()
+            .gap(px(8.))
+            .px(px(13.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(row_border)
+            .text_size(px(style::font::TIP))
+            .text_color(muted)
             .child(
                 Icon::empty()
                     .path("icons/flask.svg")
                     .size(px(style::dims::ICON_XS))
                     .text_color(muted),
             )
-            // spec `.vtools`：11.5px(TIP) + muted。
-            .child(div().text_size(px(style::font::TIP)).text_color(muted).child("含测试版"))
+            .child("含测试版")
             .child(div().flex_1())
             .child(
-                Switch::new("beta-toggle")
-                    .checked(self.beta)
-                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                Switch::new("beta-toggle").checked(self.beta).on_click(cx.listener(
+                    |this, checked: &bool, _w, cx| {
                         this.beta = *checked;
                         cx.notify();
-                    })),
+                    },
+                )),
             );
 
-        // 列表主体。
+        // `.pscroll`：纯滚动容器，无 padding（每行 `.vrow` 自带 padding 9/13 + 底分隔线）。
         let list: AnyElement = match &self.releases {
             ReleasesState::NotLoaded | ReleasesState::Loading => div()
                 .p_2()
@@ -749,7 +750,8 @@ impl ToolCard {
                         .child("暂无版本")
                         .into_any_element()
                 } else {
-                    let mut list = v_flex().id("vlist").max_h(px(SCROLL_MAX_H)).gap_1();
+                    // 行间无 gap——间距靠每行 py(9) + border_b 承担（对齐 my.html `.vrow`）。
+                    let mut list = v_flex().id("vlist").max_h(px(SCROLL_MAX_H));
                     for (ix, r) in shown.into_iter().enumerate() {
                         list = list.child(self.ver_row(
                             ix,
@@ -764,9 +766,10 @@ impl ToolCard {
             }
         };
 
+        // 根容器不设 gap：各分区自带 padding + border，对齐 my.html `.panel` 结构
+        // （与主面板 `.phead/.pseg/.pbody/.pmenu` 同款手法）。
         v_flex()
             .w(px(CARD_W))
-            .gap_2()
             .child(header)
             .child(vtools)
             .child(list)
@@ -866,8 +869,9 @@ impl ToolCard {
 
         h_flex()
             .items_center()
-            .gap_2()
-            .py_1()
+            .gap(px(8.))
+            .py(px(9.))
+            .px(px(13.))
             .border_b_1()
             .border_color(row_border)
             .when(is_current, |this| {
@@ -908,35 +912,31 @@ impl ToolCard {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let faint = crate::ui::style::faint(theme);
+        let row_border = theme.table_row_border;
+        let mono_chip = theme.mono_font_family.clone();
+        let muted_chip = theme.muted_foreground;
 
-        let header = h_flex()
-            .items_center()
-            .gap_2()
-            .child(self.back_button(cx))
-            .child(div().font_weight(FontWeight::MEDIUM).child("更新日志"));
+        // `.phead`：返回键 + 标题（无副标题）。
+        let back = self.back_button(cx);
+        let header = panel_phead(back, Some(("更新日志", None)), row_border, faint);
 
-        let body: AnyElement = match &self.releases {
-            ReleasesState::NotLoaded | ReleasesState::Loading => div()
-                .p_2()
-                .text_size(px(style::font::BODY))
-                .text_color(muted)
-                .child("加载更新日志中…")
-                .into_any_element(),
-            ReleasesState::Err(e) => div()
-                .p_2()
-                .text_size(px(style::font::BODY))
-                .text_color(danger)
-                .child(SharedString::from(format!("加载失败：{e}")))
-                .into_any_element(),
+        // 数据区：加载/错误/空 → 占位段；就绪 → nchips + nbody 两段。
+        // 拆掉原中间 `body` 容器：nchips / nbody 升为根直接子段，各自贴边 padding + 分隔线，
+        // 对齐 my.html `.nchips`（padding 10/13 + border-b + flex-wrap）与 `.nbody`（padding 12/15）。
+        enum NotesBody {
+            Loading,
+            Err(String),
+            Empty,
+            Ready { chips: AnyElement, body: AnyElement },
+        }
+        let body_kind = match &self.releases {
+            ReleasesState::NotLoaded | ReleasesState::Loading => NotesBody::Loading,
+            ReleasesState::Err(e) => NotesBody::Err(format!("加载失败：{e}")),
             ReleasesState::Loaded(all) => {
                 let shown = self.shown_releases(all);
                 if shown.is_empty() {
-                    div()
-                        .p_2()
-                        .text_size(px(style::font::BODY))
-                        .text_color(muted)
-                        .child("暂无更新日志")
-                        .into_any_element()
+                    NotesBody::Empty
                 } else {
                     // 选中版本：notes_tag 命中则用之，否则取列表首条。
                     let selected = self
@@ -945,18 +945,22 @@ impl ToolCard {
                         .filter(|t| shown.iter().any(|r| &r.tag_name == t))
                         .or_else(|| shown.first().map(|r| r.tag_name.clone()));
 
-                    // 版本 chip（药丸样式：rounded_full）。
-                    let mono_chip = cx.theme().mono_font_family.clone();
-                    let muted_chip = cx.theme().muted_foreground;
-                    let mut chips = h_flex().gap_1().flex_wrap();
+                    // `.nchips`：版本药丸行（mono / 11px）。padding 10/13 + 底分隔线 + flex-wrap。
+                    let mut chips = h_flex()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .px(px(13.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(row_border);
                     for (ix, r) in shown.iter().enumerate() {
                         let tag = r.tag_name.clone();
                         let active = selected.as_deref() == Some(tag.as_str());
                         let tag_click = tag.clone();
                         chips = chips.child(
                             // my.html `.nchip`：mono 字体、11px；未选中=有边框药丸 + muted 字，
-                            // 选中=primary 药丸（白字）。自绘 btn 链 .font_family/.text_color 落到
-                            // self.style、render 末尾 refine——不会踩 gpui Button 的变体前景覆盖坑。
+                            // 选中=primary 药丸（白字）。btn 的 primary 变体 border 默认即 primary 色，
+                            // 与设计 `.nchip.on{border-color:primary-bg}` 一致。
                             btn(("nchip", ix))
                                 .label(tag)
                                 .xs()
@@ -977,8 +981,8 @@ impl ToolCard {
                                 })),
                         );
                     }
-
-                    // 正文（选中 release 的 body）。
+                    let chips = chips.into_any_element();
+                    // 正文（选中 release 的 body）。`.nbody` padding 12/15（左右 15，比其他段宽）。
                     let sel = shown
                         .iter()
                         .find(|r| selected.as_deref() == Some(r.tag_name.as_str()));
@@ -989,10 +993,11 @@ impl ToolCard {
                         .and_then(|r| r.body.clone())
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "（无 release notes）".into());
-
-                    let notes = div()
+                    let body = div()
                         .id("nbody")
                         .max_h(px(SCROLL_MAX_H))
+                        .px(px(15.))
+                        .py(px(12.))
                         .child(
                             v_flex()
                                 .gap_1()
@@ -1006,50 +1011,60 @@ impl ToolCard {
                                 // release notes 走扁平纯文本渲染（绕开 TextView::markdown 栈溢出）。
                                 .child(render_release_notes_body(&body_raw, cx)),
                         )
-                        .overflow_y_scrollbar();
+                        .overflow_y_scrollbar()
+                        .into_any_element();
 
-                    v_flex()
-                        .gap_2()
-                        .child(chips)
-                        .child(notes)
-                        .into_any_element()
+                    NotesBody::Ready { chips, body }
                 }
             }
         };
 
-        // 「全文」→ 复用 tool_table 的对话框（按当前选中版本取 body）。my.html 行 1321 = `.btn.sm`。
-        let footer = btn("fulllog")
-            .sm()
-            .w_full()
-            .label("在对话框中看全文")
-            .icon("icons/ext.svg")
-            .on_click(cx.listener(|this, _ev, window, cx| {
-                let picked = if let ReleasesState::Loaded(all) = &this.releases {
-                    let shown = this.shown_releases(all);
-                    let selected = this
-                        .notes_tag
-                        .clone()
-                        .filter(|t| shown.iter().any(|r| &r.tag_name == t))
-                        .or_else(|| shown.first().map(|r| r.tag_name.clone()));
-                    selected
-                        .and_then(|tag| all.iter().find(|r| r.tag_name == tag))
-                        .map(|r| (r.tag_name.clone(), r.body.clone()))
-                } else {
-                    None
-                };
-                if let Some((tag, body)) = picked {
-                    let name = this.tool.name.clone();
-                    show_release_notes(window, cx, &name, &tag, body.as_deref());
-                }
-            }));
+        // `.pfoot`：「在对话框中看全文」按钮区，顶分隔线、按钮 flex:1 居中。
+        // my.html 行 1321 = `.btn.sm` + `.pfoot .btn{flex:1;justify-content:center}`。
+        let fulllog_handler = cx.listener(|this, _ev, window, cx| {
+            let picked = if let ReleasesState::Loaded(all) = &this.releases {
+                let shown = this.shown_releases(all);
+                let selected = this
+                    .notes_tag
+                    .clone()
+                    .filter(|t| shown.iter().any(|r| &r.tag_name == t))
+                    .or_else(|| shown.first().map(|r| r.tag_name.clone()));
+                selected
+                    .and_then(|tag| all.iter().find(|r| r.tag_name == tag))
+                    .map(|r| (r.tag_name.clone(), r.body.clone()))
+            } else {
+                None
+            };
+            if let Some((tag, body)) = picked {
+                let name = this.tool.name.clone();
+                show_release_notes(window, cx, &name, &tag, body.as_deref());
+            }
+        });
+        let footer = div()
+            .px(px(13.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(row_border)
+            .child(
+                btn("fulllog")
+                    .sm()
+                    .w_full()
+                    .label("在对话框中看全文")
+                    .icon("icons/ext.svg")
+                    .on_click(fulllog_handler),
+            );
 
-        v_flex()
-            .w(px(CARD_W))
-            .gap_2()
-            .child(header)
-            .child(body)
-            .child(footer)
-            .into_any_element()
+        // 根容器不设 gap：各分区自带 padding + border，对齐 my.html `.panel` 结构。
+        let mut root = v_flex().w(px(CARD_W)).child(header);
+        match body_kind {
+            NotesBody::Loading => root = root.child(placeholder("加载更新日志中…", muted)),
+            NotesBody::Err(e) => root = root.child(placeholder_err(e, danger)),
+            NotesBody::Empty => root = root.child(placeholder("暂无更新日志", muted)),
+            NotesBody::Ready { chips, body } => {
+                root = root.child(chips).child(body);
+            }
+        }
+        root.child(footer).into_any_element()
     }
 
     // ---------------- 编辑设置面板 ----------------
@@ -1362,6 +1377,74 @@ impl ToolCard {
                 .into_any_element(),
         )
     }
+}
+
+/// 子面板通用 `.phead`：返回键 + 标题（13px / 600）+ 可选副标题（11px faint）+ 底分隔线。
+///
+/// 主面板 `render_main` 的 `.phead` 因含源 chip / 版本态而结构不同，不走此 helper；
+/// Versions / Notes 子面板标题区结构一致，统一从这儿出，避免三处手搓 drift。gap 与 padding
+/// 取自 my.html `.phead{gap:9px;padding:11px 13px;border-bottom:1px solid row-border}`。
+/// `title = (文案, 可选副标题)`；副标题走第三级 faint（非 muted），本函数自取 theme，调用方无需传。
+/// 子面板通用 `.phead`：返回键 + 标题（13px / 600）+ 可选副标题（11px faint）+ 底分隔线。
+///
+/// 主面板 `render_main` 的 `.phead` 因含源 chip / 版本态而结构不同，不走此 helper；
+/// Versions / Notes 子面板标题区结构一致，统一从这儿出，避免三处手搓 drift。gap 与 padding
+/// 取自 my.html `.phead{gap:9px;padding:11px 13px;border-bottom:1px solid row-border}`。
+/// `title = (文案, 可选副标题)`；副标题走第三级 faint（非 muted）。
+/// 不取 `cx`：调用方先算好 `row_border` / `faint` 传入，避免与 `back_button(cx)` 的 `cx` 借用冲突。
+fn panel_phead(
+    back: impl IntoElement,
+    title: Option<(&'static str, Option<String>)>,
+    row_border: Hsla,
+    faint: Hsla,
+) -> AnyElement {
+    h_flex()
+        .items_center()
+        .gap(px(9.))
+        .px(px(13.))
+        .py(px(11.))
+        .border_b_1()
+        .border_color(row_border)
+        .child(back)
+        .when_some(title, |this, (label, sub)| {
+            this.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(style::font::BODY))
+                    .child(label),
+            )
+            .when_some(sub, |this, s| {
+                this.child(
+                    div()
+                        .text_size(px(style::font::LABEL))
+                        .text_color(faint)
+                        .child(s),
+                )
+            })
+        })
+        .into_any_element()
+}
+
+/// 面板内加载/空态占位段：muted 文字、贴边 padding 13（与 `.phead` 同宽，但无 border）。
+fn placeholder(text: &str, muted: Hsla) -> AnyElement {
+    div()
+        .px(px(13.))
+        .py(px(11.))
+        .text_size(px(style::font::BODY))
+        .text_color(muted)
+        .child(text.to_string())
+        .into_any_element()
+}
+
+/// 面板内错误占位段：danger 文字。与 [`placeholder`] 同结构，仅换色。
+fn placeholder_err(text: String, danger: Hsla) -> AnyElement {
+    div()
+        .px(px(13.))
+        .py(px(11.))
+        .text_size(px(style::font::BODY))
+        .text_color(danger)
+        .child(SharedString::from(text))
+        .into_any_element()
 }
 
 fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -> impl IntoElement {
