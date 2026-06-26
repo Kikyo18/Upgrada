@@ -3252,6 +3252,9 @@ impl Render for AppView {
         // 必须由根视图把这些层叠上去，否则 `open_dialog` / `push_notification` 全是空响应。
         div()
             .size_full()
+            // 全局 UI 字体（中英文混排，含中文回退）。在根节点注入，全树继承——
+            // 子级 `.font_family(mono)` 只覆盖 family、保留此 fallbacks，故中文回退不丢。
+            .font(crate::ui::font::ui_font())
             .when(dragging_col, |root| {
                 root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                     let x = f32::from(ev.position.x);

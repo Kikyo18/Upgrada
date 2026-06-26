@@ -65,6 +65,12 @@ fn apply_custom_theme(cx: &mut App) {
     theme.radius = px(8.0); // 默认圆角 8px
     theme.radius_lg = px(12.0); // 大圆角 12px
 
+    // UI 主字体名与根节点 `.font(ui_font())` 对齐：gpui-component 自带组件（tooltip /
+    // 右键菜单 / 对话框层）各自读 `theme.font_family`，不走根继承，故这里同步一份。
+    // 中文回退仅能在元素 `.font()` 上带（FontFallbacks），theme 只存 family 名——这些
+    // 库内组件多为英文/符号，缺中文回退影响可忽略；Windows 上 DirectWrite 系统回退仍兜底。
+    theme.font_family = ui::font::ui_font_family();
+
     log::info!("已套用自定义主题（mode={mode:?}）");
 }
 
