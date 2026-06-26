@@ -2315,12 +2315,12 @@ impl AppView {
         let active = self.current_page == page;
         let theme = cx.theme();
         let accent = theme.sidebar_accent;
-        let accent_fg = theme.sidebar_accent_foreground;
         let idle_fg = theme.sidebar_foreground;
-        let fg = if active { accent_fg } else { idle_fg };
+        // 选中态不再加粗/变色：文字图标一律用 idle_fg 常规字重，选中仅靠底层滑动 pill
+        // 背景区分（pill 仍在）。hover 底色（accent 半透明）仍只对非选中项生效。
+        let fg = idle_fg;
 
-        // 文字颜色/字重仍随 active 即时切换；背景高亮由底层滑动 pill 负责，
-        // 所以这里 `relative()` 抬到 pill 之上，且自身不画背景。
+        // 背景高亮由底层滑动 pill 负责，所以这里 `relative()` 抬到 pill 之上，且自身不画背景。
         v_flex()
             .id(label)
             .relative()
@@ -2332,7 +2332,6 @@ impl AppView {
             .rounded(theme.radius_lg)
             .cursor_pointer()
             .text_color(fg)
-            .when(active, |this| this.font_weight(FontWeight::MEDIUM))
             .when(!active, |this| this.hover(|h| h.bg(accent.opacity(0.25))))
             // 图标。
             .child(Icon::empty().path(icon_path).size(px(style::dims::ICON_NAV)).text_color(fg))
