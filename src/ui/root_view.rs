@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -73,6 +73,67 @@ pub struct ToastMsg {
 
 /// toast 在屏停留时长（my.html 未规定；取与 gpui-component notification 默认量级一致的 2.5s）。
 const TOAST_DWELL: Duration = Duration::from_millis(2500);
+
+/// 编辑模态进出场动画的逐帧驱动状态（仿 `tool_table::GripAnim` 范式）。
+///
+/// **为什么不用 `with_animation`**：gpui 0.2.2 的 `with_animation` 靠「改 ElementId 触发重播」，
+/// 而进场不需要（模态条件挂载，新挂载的 `AnimationState` 天然从 0 起），唯独**出场反向播**在
+/// 该模型下只能靠自增 seq 改 id 来强制重播。但改 id ⟹ 整个子树 `GlobalElementId` 变 ⟹ 子树里
+/// `overflow_y_scrollbar` 的滚动状态（按 `use_keyed_state(GlobalElementId)` 存）丢失被重置回顶
+/// ⟹ 关闭首帧「闪一下跳回顶部再播淡出」。这是双向可中断动画硬塞进单向 id 模型的必然代价。
+///
+/// 改用**视图持有 progress、逐帧闭式插值**（与 col-width grip pill 同范式）：元素树结构全程稳定、
+/// 无 `AnimationElement` 这层污染子树 id，滚动状态自然不丢；进场/出场/中途反向统一为「改 target」，
+/// 不再靠 id hack，也不再需要 seq 或卸载定时器（progress 落到 0 即真正卸载）。
+///
+/// `progress`：0 = 完全关闭（不可见），1 = 完全打开。渲染据它算 opacity/top/scrim。
+#[derive(Clone, Copy)]
+struct ModalAnim {
+    progress: f32,
+    /// 本段过渡的起点进度。`retarget` 改向时快照当前 `progress` 写入，使中途反向从眼下位置续接。
+    from: f32,
+    target: f32,
+    /// 本段过渡的起始时刻。`retarget` 改向时重置为此刻。
+    start: Instant,
+}
+
+impl ModalAnim {
+    const DURATION: Duration = style::motion::dur::MODAL_FADE;
+
+    /// 空闲初值：完全关闭、无过渡在跑。
+    fn idle() -> Self {
+        Self {
+            progress: 0.,
+            from: 0.,
+            target: 0.,
+            start: Instant::now(),
+        }
+    }
+
+    /// 改向：快照当前显示进度为新起点、设新目标、以此刻为过渡起点。目标未变则不打断。
+    fn retarget(&mut self, target: f32) {
+        if self.target == target {
+            return;
+        }
+        self.from = self.progress;
+        self.target = target;
+        self.start = Instant::now();
+    }
+
+    /// 是否还需要继续推进（progress 没追上 target）。
+    fn active(&self) -> bool {
+        (self.progress - self.target).abs() > 0.001
+    }
+
+    /// 按已逝时间闭式插值：`from → target` 经减速曲线 `ease_primary_value`，与帧率无关。
+    fn step(&self) -> f32 {
+        if !self.active() {
+            return self.target;
+        }
+        let t = (self.start.elapsed().as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
+        self.from + (self.target - self.from) * style::motion::ease_primary_value(t)
+    }
+}
 
 /// 更新源的类型选项（添加表单的下拉值）。
 const SOURCE_KINDS: [&str; 5] = ["GitHub", "GitLab", "Gitee", "Website", "Manual"];
@@ -187,11 +248,10 @@ pub struct AppView {
     show_edit_modal: bool,
     /// 当前编辑的工具索引（None = 添加新工具，Some(idx) = 编辑已有工具）
     edit_tool_idx: Option<usize>,
-    /// 编辑模态对话框进场动画序号：每次打开 +1，作为 `with_animation` 的 id 触发重播（E-003）。
-    edit_modal_seq: usize,
-    /// 模态「关闭中」中间态：gpui 的 `with_animation` 只有进场（挂载即播放），做出场必须
-    /// 保留元素在树上、先反向播完再真正卸载。true 时渲染走反向动画（淡出 + 下沉）；定时器到期才卸载。
-    edit_modal_closing: bool,
+    /// 编辑模态进出场动画的逐帧驱动状态（progress 0=关闭 1=打开）。取代旧的
+    /// `edit_modal_seq` 与 `edit_modal_closing` 的 `with_animation` 方案——见 `ModalAnim` 文档。
+    /// 关闭时 retarget(0)，progress 落回 0 即在渲染中触发真正卸载（不再用 seq 改 id，故子树滚动状态全程稳定不丢）。
+    modal_anim: ModalAnim,
     edit_name_input: Entity<InputState>,
     edit_dir_input: Entity<InputState>,
     edit_repo_input: Entity<InputState>,
@@ -347,9 +407,8 @@ impl AppView {
             nav_anim_seq: 0,
             table,
             show_edit_modal: false,
-            edit_modal_closing: false,
+            modal_anim: ModalAnim::idle(),
             edit_tool_idx: None,
-            edit_modal_seq: 0,
             edit_name_input,
             edit_dir_input,
             edit_repo_input,
@@ -716,7 +775,12 @@ impl AppView {
     }
 
     /// 渲染编辑表单（居中模态对话框）。
-    fn render_edit_modal(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    ///
+    /// **逐帧驱动**（见 `ModalAnim`）：每次渲染先推进 `modal_anim` 一帧，据 `progress` 算
+    /// opacity/top/scrim 作为普通样式直接应用——不再用 `with_animation`，元素树结构全程稳定，
+    /// 故子树里 `overflow_y_scrollbar` 的滚动状态不会因 id 变动而丢失（治「关闭闪回顶部」）。
+    /// 仍在过渡中则请求下一帧；progress 落到 0（关闭到底）则真正卸载。
+    fn render_edit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_new = self.edit_tool_idx.is_none();
         let title = if is_new {
             "添加工具"
@@ -724,14 +788,53 @@ impl AppView {
             "编辑工具"
         };
 
+        // 推进动画一帧：用推进后的 progress 渲染本帧。
+        self.modal_anim.progress = self.modal_anim.step();
+        let progress = self.modal_anim.progress;
+        // 关闭 = 目标为 0；用于错峰映射的方向判定与「到底卸载」。
+        let closing = self.modal_anim.target == 0.0;
+        if self.modal_anim.active() {
+            // 仍在过渡：请求下一帧继续推进。
+            window.request_animation_frame();
+        } else if closing && self.show_edit_modal {
+            // 关闭动画已播完（progress 落到 0）：此刻才真正卸载。
+            // 本帧外层 `.when(show_edit_modal)` 已用旧的 true 求值过、仍渲染了（不可见的）modal；
+            // 必须 `cx.notify()` 主动调度下一帧，否则 `.when` 不会重新求值 → 这层全屏
+            // `inset_0 + stop_propagation` 的遮罩透明赖在树上、吞掉所有点击（关闭后 UI 点不动）。
+            // 置 false 后下一帧 `.when` 为假即移除，render_edit_modal 不再被调、notify 不再触发，
+            // 故只多一帧、自然终止。
+            self.show_edit_modal = false;
+            self.edit_tool_idx = None;
+            self.edit_exe_expanded = false;
+            self.edit_adv_expanded = false;
+            self.edit_entry_selected = None;
+            cx.notify();
+        }
+
         let theme = cx.theme();
         let bg = theme.background;
         let border = theme.border;
         let radius_lg = theme.radius_lg;
         let overlay = theme.overlay;
-        // 关闭中：渲染反向动画（卡片淡出+下沉、遮罩淡出），由 request_close_edit_modal 触发后
-        // 经 MODAL_FADE 定时器才真正卸载。进场 / 出场共用 edit_modal_seq 作 animation id。
-        let closing = self.edit_modal_closing;
+
+        // 由统一 progress（0=关闭 1=打开，step 已含 ease_primary）算卡片 opacity/位移、遮罩压暗、
+        // pill 融色。打开时 p:0→1、关闭时 p:1→0；两向各自错峰（保留方案 E 调好的观感），中途反向
+        // 因 progress 连续故平滑续接、不跳变。
+        let p = progress.clamp(0.0, 1.0);
+        let (card_opacity, card_dy, scrim_alpha, pill_fade) = if closing {
+            // 关闭：遮罩前半段(p 1→0.5)先变亮、背景先恢复；卡片滞后到 p<0.8 才明显淡出 + 下沉 8px
+            //（卡片淡出时背景已基本变亮，白卡透亮底不灰）；pill 趁卡片淡出前先融进白卡，避免黑实底晚退。
+            let card = (p / 0.8).min(1.0);
+            let scrim = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
+            let pill = ((0.8 - p) / 0.65).clamp(0.0, 1.0);
+            (card, (1.0 - p) * 8.0, scrim, pill)
+        } else {
+            // 打开：卡片前段(p→0.35)即淡满、6px 上浮收尾；遮罩 p>0.1 才起、缓慢压暗（背景不突兀）；
+            // pill 进场保持 active 原色（不融色）。
+            let card = (p / 0.35).min(1.0);
+            let scrim = ((p - 0.1) / 0.9).clamp(0.0, 1.0);
+            (card, (1.0 - p) * 6.0, scrim, 0.0_f32)
+        };
 
         // 遮罩层 + 对话框容器
         div()
@@ -740,7 +843,8 @@ impl AppView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(overlay) // E-003: 使用主题 overlay token 而非固定黑色
+            // 遮罩压暗量由 progress 驱动（错峰见函数顶部 scrim_alpha）：进场缓慢压暗、关闭先变亮。
+            .bg(overlay.opacity(scrim_alpha))
             // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
             // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
@@ -808,7 +912,7 @@ impl AppView {
                             .min_h_0()
                             .overflow_y_scrollbar()
                             .overflow_x_hidden()
-                            .child(self.render_edit_form(cx, Some((self.edit_modal_seq, closing)))),
+                            .child(self.render_edit_form(cx, Some(pill_fade))),
                     )
                     // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
                     .child(
@@ -836,72 +940,24 @@ impl AppView {
                                     })),
                             ),
                     )
-                    // 进场（方案 E：柔和淡入 + 错峰）：卡片做 **opacity 淡入** + 6px 轻微上浮收尾；
-                    // 关闭做反向 **淡出 + 8px 下沉**。这是前几个「纯位移」方案缺的那口柔和气——
-                    // 位移在不透明白卡上显得硬，淡入才柔和。
-                    //
-                    // 【为什么这次能淡入、不会灰蒙——架构依据】
-                    // gpui 0.2.2 的 `.opacity()` **不是图层合成，而是逐图元 alpha 相乘**
-                    // （window.rs：element_opacity 沿子树相乘，每个 quad 的 bg/border/text 各自乘 alpha）。
-                    // 故白卡半透明时，是白色直接和**它背后当下的东西**按 alpha 混合，无中间图层：
-                    //   · 背后是暗遮罩 → 白+暗 = 灰（这正是历史 bug 的物理本质）；
-                    //   · 背后还是亮的 app 界面（遮罩尚未压暗）→ 白+亮 = 仍亮，**不灰**。
-                    // 解法 = **错峰时序**：卡片趁背景还亮时（前 35%）淡入完成，遮罩 0.1 起才缓慢压暗，
-                    // 卡片淡完时遮罩才压暗一点点，白透的始终是较亮背景 → 灰蒙极弱。
-                    //
-                    // 【关闭 = 反向，且为消除「退场灰蒙」也错峰】关闭时遮罩**前半段(0→0.5)先快速变亮**
-                    // 回 0、背景先恢复，卡片**延迟到 0.2 才开始淡出**——卡片淡出时背景已基本变亮，同样不灰。
-                    //
-                    // gpui 0.2.2 无 with_delay，错峰靠闭包内分段映射 delta（同方案 D 手法）；两段同
-                    // seq、同 MODAL_FADE 时长保证严格同步。映射做线性缩放 + clamp，输出恒 ∈[0,1]，
-                    // 不触发 animation 元素「delta ∈ [0,1]」断言。关闭由 `request_close_edit_modal`
-                    // 置 `closing=true` + 重播 seq 触发，定时器到期再真正卸载。
-                    .with_animation(
-                        ("edit-modal-card", self.edit_modal_seq),
-                        Animation::new(style::motion::dur::MODAL_FADE)
-                            .with_easing(style::motion::ease_primary()),
-                        move |this, delta| {
-                            let (opacity, dy) = if closing {
-                                // 关闭：0.2 后开始淡出（让遮罩先变亮）；全程下沉 8px。
-                                let fade = 1.0 - ((delta - 0.2) / 0.8).clamp(0.0, 1.0);
-                                (fade, delta * 8.0)
-                            } else {
-                                // 打开：前 35% 淡满；6px 上浮收尾（位移辅助，主角是淡入）。
-                                let fade = (delta / 0.35).min(1.0);
-                                (fade, (1.0 - delta) * 6.0)
-                            };
-                            this.opacity(opacity).top(px(dy)).relative()
-                        },
-                    ),
-            )
-            // 遮罩层（方案 E 错峰）：打开时 **0.1 起、贯穿全程缓慢压暗**（不再「延迟到 35% 才啪一下」，
-            // 而是提前且更慢，铺展开来不突兀）；关闭时 **前半段快速变亮回 0**（背景先恢复，卡片随后淡出无灰）。
-            // scrim 是半透明色，本身不会褪色。
-            .with_animation(
-                ("edit-modal-scrim", self.edit_modal_seq),
-                Animation::new(style::motion::dur::MODAL_FADE)
-                    .with_easing(style::motion::ease_primary()),
-                move |this, delta| {
-                    let scrim_p = if closing {
-                        // 关闭：0→0.5 快速变亮回 0，之后保持 0（背景已恢复）。
-                        (1.0 - delta / 0.5).max(0.0)
-                    } else {
-                        // 打开：0→0.1 仍全透明（卡片此间起步淡入），0.1→1.0 缓慢线性压暗到 overlay。
-                        ((delta - 0.1) / 0.9).clamp(0.0, 1.0)
-                    };
-                    this.bg(overlay.opacity(scrim_p))
-                },
+                    // 卡片淡入/淡出 + 位移：由统一 progress 驱动（见函数顶部逐帧推进）。进出场对称、
+                    // 中途反向从眼下位置平滑续接。**不做 opacity 与遮罩压暗的重叠**——progress 同时驱动
+                    // 卡片 opacity 与遮罩 alpha，关闭时二者同步回落，卡片淡出时遮罩也在变亮，白透的恒是
+                    // 渐亮的背景，不会「白+暗=灰」（逐图元 alpha 相乘的物理本质，见 ModalAnim 注释）。
+                    .opacity(card_opacity)
+                    .top(px(card_dy))
+                    .relative(),
             )
     }
 
     /// 渲染编辑表单内容。
     ///
-    /// `modal_anim`：透传给 `render_source_segment`，供 GitHub pill 退场融色。来自
-    /// `render_edit_modal` 的 `(edit_modal_seq, edit_modal_closing)`。
+    /// `pill_fade`：透传给 `render_source_segment` 的 GitHub pill 退场融色进度（0=原色，1=已融进
+    /// 白卡）。来自 `render_edit_modal` 按 progress 算出的 `pill_fade`（仅关闭时 >0）。
     fn render_edit_form(
         &self,
         cx: &mut Context<Self>,
-        modal_anim: Option<(usize, bool)>,
+        pill_fade: Option<f32>,
     ) -> impl IntoElement {
         let tool = self
             .edit_tool_idx
@@ -926,7 +982,7 @@ impl AppView {
             // 探测结果回显
             .child(self.render_probe_box(tool, cx))
             // 更新源段控
-            .child(self.render_source_segment(cx, modal_anim))
+            .child(self.render_source_segment(cx, pill_fade))
             // 仓库URL
             .child(self.render_repo_url_field(cx))
             // 高级折叠区：资源匹配
@@ -1450,14 +1506,15 @@ impl AppView {
 
     /// 渲染更新源段控。
     ///
-    /// `modal_anim`：编辑模态退场动画上下文 `(seq, closing)`。仅 GitHub（active）pill 接收——
-    /// 退场时给它叠一层「融向白卡背景色」的混色动画，根治黑色实底 pill 在逐图元 alpha 下
-    /// 视觉残留晚退的问题（见 `render_edit_modal` 卡片动画注释）。其他 pill / 整体 opacity /
-    /// 遮罩 / 进场均不动。`None`（如设置页角标段控复用本函数时）则不叠。
+    /// `pill_fade`：GitHub（active）pill 的退场融色进度（0=primary 原色，1=已完全融进白卡的非
+    /// active 态色）。退场时把它的三色在 RGB 空间插值到「非 active 态」，根治黑色实底 pill 在
+    /// 逐图元 alpha 下视觉残留晚退的问题（见 `ModalAnim` 注释）。融色进度由 `render_edit_modal`
+    /// 按统一 progress 算出（仅关闭时 >0），不再自带 `with_animation`——避免独立 animation 元素
+    /// 污染子树 id。`None`（如设置页角标段控复用本函数时）则不叠（等价 fade=0）。
     fn render_source_segment(
         &self,
         cx: &mut Context<Self>,
-        modal_anim: Option<(usize, bool)>,
+        pill_fade: Option<f32>,
     ) -> impl IntoElement {
         let theme = cx.theme();
 
@@ -1472,44 +1529,25 @@ impl AppView {
             cx,
         );
 
-        // 退场融色：关闭时把 active pill 的三色（primary 底/边 + primary_foreground 字）在
-        // RGB 空间插值到「非 active 态」三色（background 底 + border 边 + muted_foreground 字），
+        // 退场融色：按 `pill_fade` 把 active pill 的三色（primary 底/边 + primary_foreground 字）
+        // 在 RGB 空间插值到「非 active 态」三色（background 底 + border 边 + muted_foreground 字），
         // 让黑 pill 趁卡片尚未显著淡出就先融进白卡、与相邻「即将」pill 同化，对比归零——后续整卡
-        // 统一降 opacity 时它已无对比、与白底同步消失，不再「晚退」。窗口压在前 50%（卡片淡出
-        // 起步于 delta≈0.2，融色在其前半段完成，避开「半透明黑浮亮底」的高残留区间）。
-        // 进场（closing=false）fade 恒 0，pill 保持 active 原色，进场观感不变。
-        // 用与卡片同 seq 触发重播，但挂在 pill 上、ElementId 路径不同 → 状态独立、互不干扰。
-        let github = match modal_anim {
-            Some((seq, closing)) => {
-                let primary = theme.primary;
-                let primary_fg = theme.primary_foreground;
-                let bg = theme.background;
-                let border = theme.border;
-                let muted_fg = theme.muted_foreground;
+        // 统一降 opacity 时它已无对比、与白底同步消失，不再「晚退」。fade=0（进场或 None）时保持
+        // active 原色。直接套用插值色、无 `with_animation`：progress 已是平滑值，每帧渲染即得。
+        let github = match pill_fade {
+            Some(fade) if fade > 0.0 => {
+                let fade = fade.clamp(0.0, 1.0);
                 github
-                    .with_animation(
-                        ("esrc-github-fade", seq),
-                        Animation::new(style::motion::dur::MODAL_FADE)
-                            .with_easing(style::motion::ease_primary()),
-                        move |this, delta| {
-                            // 融色窗口对齐卡片淡出起步（delta 0.2），但终点提前到 0.85——
-                            // 让 pill 在卡片 opacity 还剩约 15% 时就已完全融进白卡色，抹掉
-                            // 「对比度衰减慢于 opacity」的残留尾巴（黑 pill 感知可见性收得比白卡慢）。
-                            // 终点已是白卡色，提前这 15% 的早退肉眼几乎无感，换来无残留。
-                            // delta∈[0,0.2] 期间卡片尚未淡出、pill 保持纯黑原色，无错位。
-                            let fade = if closing {
-                                ((delta - 0.2) / 0.65).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            this.bg(style::lerp_rgb(primary, bg, fade))
-                                .border_color(style::lerp_rgb(primary, border, fade))
-                                .text_color(style::lerp_rgb(primary_fg, muted_fg, fade))
-                        },
-                    )
+                    .bg(style::lerp_rgb(theme.primary, theme.background, fade))
+                    .border_color(style::lerp_rgb(theme.primary, theme.border, fade))
+                    .text_color(style::lerp_rgb(
+                        theme.primary_foreground,
+                        theme.muted_foreground,
+                        fade,
+                    ))
                     .into_any_element()
             }
-            None => github.into_any_element(),
+            _ => github.into_any_element(),
         };
 
         v_flex()
@@ -2001,10 +2039,9 @@ impl AppView {
     ) {
         self.edit_tool_idx = tool_idx;
         self.show_edit_modal = true;
-        // 重置关闭中标志：可能上一次关闭动画未跑完就被重新打开。
-        self.edit_modal_closing = false;
-        // E-003: 每次打开自增动画序号，使进场动画重播。
-        self.edit_modal_seq = self.edit_modal_seq.wrapping_add(1);
+        // 进场：目标进度设为 1。若上一次关闭动画未播完就重新打开，retarget 会从眼下 progress
+        // 平滑续接到 1（不跳变）；若已完全关闭（progress=0）则从头淡入。
+        self.modal_anim.retarget(1.0);
 
         // 如果是编辑现有工具，预填表单
         if let Some(idx) = tool_idx {
@@ -2070,41 +2107,13 @@ impl AppView {
         cx.notify();
     }
 
-    /// 请求关闭编辑表单：**先播出场动画再卸载**（gpui 的 `with_animation` 只有进场，
-    /// 出场须引入「关闭中」中间态 + 定时器延迟真正卸载——照搬 `push_toast` 的 seq 防竞态套路）。
+    /// 请求关闭编辑表单：把动画目标设为 0（淡出 + 下沉），**不立即卸载**。
     ///
-    /// 设 `edit_modal_closing = true` 并 `edit_modal_seq += 1`（重播为反向动画的 id），`cx.spawn`
-    /// 起一个 `MODAL_FADE` 时长的定时器；到期后若 seq 未被后续操作顶替（未重新打开/再次关闭）则
-    /// 真正 `close_edit_modal` 卸载。重复点关闭只有最后一次的定时器会生效（前者 seq 已过期）。
+    /// 逐帧驱动下，卸载时机由 `render_edit_modal` 在 `progress` 落到 0（出场播完）时决定——无需
+    /// 定时器、无需 seq 防竞态：中途若再点开，`open_edit_modal` 把 target 改回 1，progress 从眼下
+    /// 位置平滑回弹，天然续接。`cx.notify()` 触发一次渲染，由它发起后续 `request_animation_frame`。
     fn request_close_edit_modal(&mut self, cx: &mut Context<Self>) {
-        // 已在关闭中则忽略，避免重复起定时器。
-        if self.edit_modal_closing {
-            return;
-        }
-        self.edit_modal_closing = true;
-        self.edit_modal_seq = self.edit_modal_seq.wrapping_add(1);
-        let my_seq = self.edit_modal_seq;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            smol::Timer::after(style::motion::dur::MODAL_FADE).await;
-            let _ = this.update(cx, |this, cx| {
-                // 仅当仍是这次关闭（seq 未变且仍处于关闭中）才真正卸载。
-                if this.edit_modal_closing && this.edit_modal_seq == my_seq {
-                    this.close_edit_modal(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 真正卸载编辑表单（出场动画结束后调用，或无动画场景直接调用）。
-    fn close_edit_modal(&mut self, cx: &mut Context<Self>) {
-        self.show_edit_modal = false;
-        self.edit_modal_closing = false;
-        self.edit_tool_idx = None;
-        self.edit_exe_expanded = false;
-        self.edit_adv_expanded = false;
-        self.edit_entry_selected = None;
+        self.modal_anim.retarget(0.0);
         cx.notify();
     }
 
