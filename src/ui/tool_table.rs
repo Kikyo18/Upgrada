@@ -4,12 +4,11 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme, Icon, Sizable, WindowExt,
+    ActiveTheme, Icon, WindowExt,
     h_flex,
     progress::Progress,
     scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
-    tag::Tag,
     v_flex,
 };
 
@@ -17,6 +16,7 @@ use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
 use crate::core::{config, downloader, extractor, github, local_probe, source, timefmt, version};
 use crate::ui::btn::btn;
 use crate::ui::root_view::{AppView, ToastKind};
+use crate::ui::src_chip::{SrcChipVariant, src_chip};
 use crate::ui::style;
 use crate::ui::tool_card::ToolCard;
 
@@ -858,23 +858,17 @@ impl ToolTableDelegate {
                 .child(row.tool.display_name())
                 .into_any_element(),
             1 => {
-                // "来源"列 chip：my.html `.src-chip` 是 inline `<span>`，宽度由内容（"GitHub"）决定、
-                // **不撑满 `<td>`**。gpui-component `Tag` 内部 `div().flex()` 无显式宽度，放进 block
-                // 单元格（`cell` 是 `div().w(col_w)`，默认 Display::Block）会被撑满成整列宽——拖列宽
-                // 时圆角胶囊跟着变大变小。修法：用 `h_flex` 把 chip 作 flex item 包起来（flex item
-                // 默认 grow=0 → 宽度=内容宽），胶囊紧贴文字、不再随列宽变化。
+                // "来源"列 chip：my.html `.src-chip` 是 inline `<span>`，宽度由内容决定、不撑满 `<td>`。
+                // `cell` 是 `div().w(col_w)`（默认 Display::Block），直接放 chip 会被撑满成整列宽，
+                // 拖列宽时圆角胶囊跟着变大变小。用 `h_flex` 把 chip 作 flex item 包起来
+                // （grow=0 → 宽度=内容宽），胶囊紧贴文字、不再随列宽变化。
                 h_flex()
                     .items_center()
-                    .child(
-                        Tag::secondary()
-                            .small()
-                            .rounded_full()
-                            .bg(gpui::transparent_black())
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_size(px(style::font::STRONG))
-                            .child(row.tool.source.kind_label()),
-                    )
+                    .child(src_chip(
+                        row.tool.source.kind_label(),
+                        SrcChipVariant::Display,
+                        cx,
+                    ))
                     .into_any_element()
             }
             2 => {

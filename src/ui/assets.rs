@@ -41,6 +41,7 @@ const ICONS: &[(&str, &[u8])] = &[
     icon!("info"),     // 关于
     // —— 通用动作 / 工具栏 ——
     icon!("box"),     // 包裹
+    icon!("link"),    // 网站源（my.html `#i-link`）
     icon!("down"),    // 下载并安装
     icon!("refresh"), // 检查更新
     icon!("rotate"),  // 重新安装

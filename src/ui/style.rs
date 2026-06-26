@@ -105,6 +105,15 @@ pub mod dims {
     pub const NAV_GAP: f32 = 8.;
     /// 左侧 Logo 圆角方块边长。
     pub const LOGO_BOX: f32 = 48.;
+
+    /// 展示 chip 内边距（HTML `.src-chip` padding 2·8）。
+    pub const CHIP_PX: f32 = 8.;
+    pub const CHIP_PY: f32 = 2.;
+    /// 源选择 pill 内边距（HTML `.esrc button` padding 6·12）。
+    pub const SRC_PILL_PX: f32 = 12.;
+    pub const SRC_PILL_PY: f32 = 6.;
+    /// 源选择 pill 图标与文字间距（HTML `.esrc button` gap 6）。
+    pub const SRC_PILL_GAP: f32 = 6.;
 }
 
 /// 圆角刻度 —— 对齐 HTML 的 `--r-sm/md/lg/xl`。

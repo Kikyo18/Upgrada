@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme, Icon, IndexPath, InteractiveElementExt, Root, Sizable, Theme, ThemeMode, WindowExt,
+    ActiveTheme, Icon, IndexPath, InteractiveElementExt, Root, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
     description_list::{DescriptionItem, DescriptionList},
     dialog::DialogButtonProps,
@@ -15,7 +15,6 @@ use gpui_component::{
     scroll::ScrollableElement,
     select::{Select, SelectState},
     table::TableState,
-    tag::Tag,
     v_flex,
 };
 
@@ -25,6 +24,7 @@ use crate::core::{
     platform,
 };
 use crate::ui::btn::btn;
+use crate::ui::src_chip::{SrcChipVariant, src_chip};
 use crate::ui::style;
 use crate::ui::tool_card::ToolCard;
 use crate::ui::tool_table::{ToolRow, ToolStatus, ToolTableDelegate};
@@ -785,16 +785,11 @@ impl AppView {
                                     )
                                     // E-004: 添加来源 chip
                                     .when(!is_new, |this| {
-                                        this.child(
-                                            Tag::new()
-                                                .small()
-                                                .rounded_full()
-                                                .bg(gpui::transparent_black())
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_size(px(style::font::LABEL))
-                                                .child("GitHub"),
-                                        )
+                                        this.child(src_chip(
+                                            "GitHub",
+                                            SrcChipVariant::Display,
+                                            cx,
+                                        ))
                                     }),
                             )
                             .child(
@@ -1449,53 +1444,12 @@ impl AppView {
     /// 渲染更新源段控。
     fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let primary = theme.primary;
-        let primary_fg = theme.primary_foreground;
-        let border = theme.border;
-        let bg = theme.background;
-        let muted = theme.muted_foreground;
-        let warn = style::soft_tint(theme.warning);
 
         // E-017: 5 个源 pill。**与设置页角标段控 `badge_seg` 是 my.html 同一个 `.esrc` 类**
-        // （`#editSrc` / `#badgeSeg` 共用），故两者样式应完全一致，基准即 `.esrc`：
-        // gap5 / 按钮 12px + 1px border + bg=background + muted 字 / hover 描边 muted /
-        // `.on` primary 实底+白字+MEDIUM+primary 描边 / `.soon` opacity.5 + warning 软底「即将」。
+        // （`#editSrc` / `#badgeSeg` 共用），故两者样式应完全一致。样式集中到 `src_chip`
+        // 工厂的 `Selector` 变体，这里只声明 5 个源的 (label, active, soon, icon)。
+        // 图标对齐 my.html:1416-1420：github/gitlab/gitee=box / 网站=link / 手动=无。
         // 目前仅 GitHub 接通（激活），其余标「即将」占位、非交互。
-        let pill = move |label: &'static str, active: bool, soon: bool| {
-            h_flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(6.))
-                .rounded(px(style::radius::PILL))
-                .border_1()
-                .text_size(px(style::font::SECONDARY))
-                .map(|p| {
-                    if active {
-                        p.bg(primary)
-                            .text_color(primary_fg)
-                            .border_color(primary)
-                            .font_weight(FontWeight::MEDIUM)
-                    } else {
-                        p.bg(bg).text_color(muted).border_color(border)
-                    }
-                })
-                // `.soon`：占位项半透明（不可点暗示），「即将」角标 warning 软底（对齐 `.esrc .soon::after`）。
-                .when(soon, |p| p.opacity(0.5))
-                .child(label)
-                .when(soon, |p| {
-                    p.child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(style::font::TAG))
-                            .rounded(px(style::radius::SM))
-                            .bg(warn.bg)
-                            .text_color(warn.fg)
-                            .child("即将"),
-                    )
-                })
-        };
-
         v_flex()
             .gap_1()
             .child(
@@ -1512,11 +1466,31 @@ impl AppView {
                 h_flex()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(pill("GitHub", true, false))
-                    .child(pill("GitLab", false, true))
-                    .child(pill("Gitee", false, true))
-                    .child(pill("网站", false, true))
-                    .child(pill("手动", false, true)),
+                    .child(src_chip(
+                        "GitHub",
+                        SrcChipVariant::Selector { active: true, soon: false, icon: Some("icons/box.svg") },
+                        cx,
+                    ))
+                    .child(src_chip(
+                        "GitLab",
+                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/box.svg") },
+                        cx,
+                    ))
+                    .child(src_chip(
+                        "Gitee",
+                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/box.svg") },
+                        cx,
+                    ))
+                    .child(src_chip(
+                        "网站",
+                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/link.svg") },
+                        cx,
+                    ))
+                    .child(src_chip(
+                        "手动",
+                        SrcChipVariant::Selector { active: false, soon: true, icon: None },
+                        cx,
+                    )),
             )
     }
 

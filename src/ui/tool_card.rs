@@ -35,7 +35,6 @@ use gpui_component::{
     scroll::ScrollableElement,
     switch::Switch,
     table::TableState,
-    tag::Tag,
     v_flex,
 };
 
@@ -43,6 +42,7 @@ use crate::core::models::{ReleaseInfo, TrackedTool};
 use crate::core::{github, source, version};
 use crate::ui::btn::btn;
 use crate::ui::help_hint::{ActiveHint, HelpHintHost, HelpHintPlacement, help_hint, tip_bubble};
+use crate::ui::src_chip::{SrcChipVariant, src_chip};
 use crate::ui::style;
 use crate::ui::tool_table::{Mode, ToolTableDelegate, render_release_notes_body, show_release_notes};
 
@@ -293,7 +293,6 @@ impl ToolCard {
         let foreground = theme.foreground;
         let muted = theme.muted_foreground;
         let info = theme.info;
-        let border = theme.border;
         let row_border = theme.table_row_border;
         let mode_check = self.mode_check;
         let is_unchecked = self.tool.current_tag.is_none() && self.tool.current_version.is_none();
@@ -320,16 +319,11 @@ impl ToolCard {
                     .text_size(px(style::font::BODY))
                     .child(self.tool.name.clone()),
             )
-            .child(
-                Tag::secondary()
-                    .small()
-                    .rounded_full()
-                    .bg(gpui::transparent_black())
-                    .border_1()
-                    .border_color(border)
-                    .text_size(px(style::font::LABEL))
-                    .child(self.tool.source.kind_label()),
-            )
+            .child(src_chip(
+                self.tool.source.kind_label(),
+                SrcChipVariant::Display,
+                cx,
+            ))
             .child(div().flex_1())
             .child(
                 h_flex()
