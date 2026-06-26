@@ -808,7 +808,7 @@ impl AppView {
                             .min_h_0()
                             .overflow_y_scrollbar()
                             .overflow_x_hidden()
-                            .child(self.render_edit_form(cx)),
+                            .child(self.render_edit_form(cx, Some((self.edit_modal_seq, closing)))),
                     )
                     // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
                     .child(
@@ -895,7 +895,14 @@ impl AppView {
     }
 
     /// 渲染编辑表单内容。
-    fn render_edit_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    ///
+    /// `modal_anim`：透传给 `render_source_segment`，供 GitHub pill 退场融色。来自
+    /// `render_edit_modal` 的 `(edit_modal_seq, edit_modal_closing)`。
+    fn render_edit_form(
+        &self,
+        cx: &mut Context<Self>,
+        modal_anim: Option<(usize, bool)>,
+    ) -> impl IntoElement {
         let tool = self
             .edit_tool_idx
             .and_then(|idx| self.config.tools.get(idx));
@@ -919,7 +926,7 @@ impl AppView {
             // 探测结果回显
             .child(self.render_probe_box(tool, cx))
             // 更新源段控
-            .child(self.render_source_segment(cx))
+            .child(self.render_source_segment(cx, modal_anim))
             // 仓库URL
             .child(self.render_repo_url_field(cx))
             // 高级折叠区：资源匹配
@@ -1442,7 +1449,16 @@ impl AppView {
     }
 
     /// 渲染更新源段控。
-    fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    ///
+    /// `modal_anim`：编辑模态退场动画上下文 `(seq, closing)`。仅 GitHub（active）pill 接收——
+    /// 退场时给它叠一层「融向白卡背景色」的混色动画，根治黑色实底 pill 在逐图元 alpha 下
+    /// 视觉残留晚退的问题（见 `render_edit_modal` 卡片动画注释）。其他 pill / 整体 opacity /
+    /// 遮罩 / 进场均不动。`None`（如设置页角标段控复用本函数时）则不叠。
+    fn render_source_segment(
+        &self,
+        cx: &mut Context<Self>,
+        modal_anim: Option<(usize, bool)>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
 
         // E-017: 5 个源 pill。**与设置页角标段控 `badge_seg` 是 my.html 同一个 `.esrc` 类**
@@ -1450,6 +1466,52 @@ impl AppView {
         // 工厂的 `Selector` 变体，这里只声明 5 个源的 (label, active, soon, icon)。
         // 图标对齐 my.html:1416-1420：github/gitlab/gitee=box / 网站=link / 手动=无。
         // 目前仅 GitHub 接通（激活），其余标「即将」占位、非交互。
+        let github = src_chip(
+            "GitHub",
+            SrcChipVariant::Selector { active: true, soon: false, icon: Some("icons/box.svg") },
+            cx,
+        );
+
+        // 退场融色：关闭时把 active pill 的三色（primary 底/边 + primary_foreground 字）在
+        // RGB 空间插值到「非 active 态」三色（background 底 + border 边 + muted_foreground 字），
+        // 让黑 pill 趁卡片尚未显著淡出就先融进白卡、与相邻「即将」pill 同化，对比归零——后续整卡
+        // 统一降 opacity 时它已无对比、与白底同步消失，不再「晚退」。窗口压在前 50%（卡片淡出
+        // 起步于 delta≈0.2，融色在其前半段完成，避开「半透明黑浮亮底」的高残留区间）。
+        // 进场（closing=false）fade 恒 0，pill 保持 active 原色，进场观感不变。
+        // 用与卡片同 seq 触发重播，但挂在 pill 上、ElementId 路径不同 → 状态独立、互不干扰。
+        let github = match modal_anim {
+            Some((seq, closing)) => {
+                let primary = theme.primary;
+                let primary_fg = theme.primary_foreground;
+                let bg = theme.background;
+                let border = theme.border;
+                let muted_fg = theme.muted_foreground;
+                github
+                    .with_animation(
+                        ("esrc-github-fade", seq),
+                        Animation::new(style::motion::dur::MODAL_FADE)
+                            .with_easing(style::motion::ease_primary()),
+                        move |this, delta| {
+                            // 融色窗口对齐卡片淡出起步（delta 0.2），但终点提前到 0.85——
+                            // 让 pill 在卡片 opacity 还剩约 15% 时就已完全融进白卡色，抹掉
+                            // 「对比度衰减慢于 opacity」的残留尾巴（黑 pill 感知可见性收得比白卡慢）。
+                            // 终点已是白卡色，提前这 15% 的早退肉眼几乎无感，换来无残留。
+                            // delta∈[0,0.2] 期间卡片尚未淡出、pill 保持纯黑原色，无错位。
+                            let fade = if closing {
+                                ((delta - 0.2) / 0.65).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            this.bg(style::lerp_rgb(primary, bg, fade))
+                                .border_color(style::lerp_rgb(primary, border, fade))
+                                .text_color(style::lerp_rgb(primary_fg, muted_fg, fade))
+                        },
+                    )
+                    .into_any_element()
+            }
+            None => github.into_any_element(),
+        };
+
         v_flex()
             .gap_1()
             .child(
@@ -1466,11 +1528,7 @@ impl AppView {
                 h_flex()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(src_chip(
-                        "GitHub",
-                        SrcChipVariant::Selector { active: true, soon: false, icon: Some("icons/box.svg") },
-                        cx,
-                    ))
+                    .child(github)
                     .child(src_chip(
                         "GitLab",
                         SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/box.svg") },

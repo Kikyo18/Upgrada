@@ -1507,7 +1507,7 @@ fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
     // 握把主体高度 + 光圈高度都按 p 插值；颜色 RGB 插值；光圈透明度 16% × p。
     let bar_h = 16. + (LIT_HEIGHT - 16.) * p;
     let glow_h = 16. + GLOW_SPREAD + (LIT_HEIGHT - 16.) * p;
-    let bar_color = lerp_rgb(border, info, p);
+    let bar_color = style::lerp_rgb(border, info, p);
 
     div()
         .relative()
@@ -1528,23 +1528,6 @@ fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
             div().w(px(3.)).h(px(bar_h)).rounded_full().bg(bar_color),
         )
         .into_any_element()
-}
-
-/// RGB 空间线性插值（修复 HSLA 插值的「灰→绿→蓝」色相环绕行问题）。
-///
-/// **为什么不用 HSLA**：灰色（低饱和度）到彩色（高饱和度）的 HSLA 插值会在色相环上
-/// 走捷径，导致中间状态经过非预期的颜色（如灰→绿→蓝）。RGB 插值保证单调过渡。
-fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    // 先转为 Rgba（gpui 内部是 HSLA，需手动转 RGB）
-    let rgba_a = a.to_rgb();
-    let rgba_b = b.to_rgb();
-    // RGB 各分量线性插值
-    let r = rgba_a.r + (rgba_b.r - rgba_a.r) * t;
-    let g = rgba_a.g + (rgba_b.g - rgba_a.g) * t;
-    let b_val = rgba_a.b + (rgba_b.b - rgba_a.b) * t;
-    let alpha = a.a + (b.a - a.a) * t;
-    // 转回 Hsla（gpui 内部表示）
-    Hsla::from(gpui::Rgba { r, g, b: b_val, a: alpha })
 }
 
 /// 表格行错落入场（stagger）：每行从下方 `offset::ROW` 浮入 + 淡入，第 `ix` 行延迟

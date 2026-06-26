@@ -14,7 +14,7 @@
 //! - 第三级弱灰（HTML 的 `--faint-fg`，元数据/占位/时间戳）用 [`faint`]，别塌缩成
 //!   `muted_foreground`（那是第二级，会丢层次）。
 
-use gpui::Hsla;
+use gpui::{Hsla, Rgba};
 use gpui_component::Theme;
 
 /// 语义浅底「三件套」：软底 + 描边 + 文字色。
@@ -66,6 +66,22 @@ pub fn faint(theme: &Theme) -> Hsla {
 /// 比 [`soft_tint`] 的底还淡，用于成行的状态强调而非独立色块。
 pub fn wash(color: Hsla) -> Hsla {
     color.opacity(0.06)
+}
+
+/// 两色在 **RGB 空间**线性插值（`t=0`→`a`，`t=1`→`b`，alpha 一并插值）。
+///
+/// 用 RGB 而非 HSLA 插值，是为了避免色相环绕行——例如灰→蓝走 HSLA 会经过「灰→绿→蓝」，
+/// RGB 空间则直奔目标色。gpui 内部色为 HSLA，故先 `to_rgb()` 插值再转回。
+///
+/// 用途：grip pill 的灰→蓝进度条、编辑模态退场时黑源 pill 融向白卡背景等「逐帧混色」场景。
+pub fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let rgba_a = a.to_rgb();
+    let rgba_b = b.to_rgb();
+    let r = rgba_a.r + (rgba_b.r - rgba_a.r) * t;
+    let g = rgba_a.g + (rgba_b.g - rgba_a.g) * t;
+    let b_val = rgba_a.b + (rgba_b.b - rgba_a.b) * t;
+    let alpha = a.a + (b.a - a.a) * t;
+    Hsla::from(Rgba { r, g, b: b_val, a: alpha })
 }
 
 /// 尺寸刻度 —— 对齐 `my.html` 里反复出现的「魔法像素」。
