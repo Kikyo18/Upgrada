@@ -77,7 +77,7 @@ where
         .rounded_full()
         .border_1()
         .border_color(border)
-        .text_size(px(style::font::BADGE))
+        .text_size(px(style::font::PX_10))
         .font_weight(FontWeight::BOLD)
         .text_color(muted)
         .cursor_pointer()
@@ -127,7 +127,7 @@ pub fn tip_bubble(text: &'static str, cx: &App) -> impl IntoElement {
         .bg(theme.foreground)
         .text_color(theme.background)
         .shadow_md()
-        .text_size(px(style::font::TIP))
+        .text_size(px(style::font::PX_11))
         .line_height(relative(1.5))
         .child(text)
 }

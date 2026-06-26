@@ -316,7 +316,7 @@ impl ToolCard {
                 div()
                     .min_w_0()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(style::font::BODY))
+                    .text_size(px(style::font::PX_12_5))
                     .child(self.tool.name.clone()),
             )
             .child(src_chip(
@@ -331,7 +331,7 @@ impl ToolCard {
                     .gap(px(6.))
                     .font_family(mono.clone())
                     // spec `.vp` 11px(LABEL)，与右键菜单头同元素一致（原误用 BODY 12.5）。
-                    .text_size(px(style::font::LABEL))
+                    .text_size(px(style::font::PX_11))
                     .flex_shrink_0()
                     .child(div().text_color(muted).child(cur))
                     .when_some(target, |this, t| {
@@ -363,7 +363,7 @@ impl ToolCard {
                 .justify_center()
                 .rounded(px(style::radius::SM))
                 .cursor_pointer()
-                .text_size(px(style::font::SECONDARY))
+                .text_size(px(style::font::PX_12_5))
                 .when(active, |s| {
                     s.bg(background)
                         .text_color(foreground)
@@ -444,7 +444,7 @@ impl ToolCard {
                             )
                             .child(
                                 div()
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("更新前备份"),
                             )
@@ -484,7 +484,7 @@ impl ToolCard {
                             )
                             .child(
                                 div()
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("测试版通道"),
                             )
@@ -557,12 +557,12 @@ impl ToolCard {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(info)
                                     .child("这个工具还没有本地版本记录"),
                             )
-                            .child(div().text_size(px(style::font::LABEL)).text_color(muted).child(
+                            .child(div().text_size(px(style::font::PX_11)).text_color(muted).child(
                                 "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
                             ))
                             .child(
@@ -633,12 +633,12 @@ impl ToolCard {
             .cursor_pointer()
             .hover(move |h| h.bg(hover_bg))
             .child(Icon::empty().path(icon).size(px(style::dims::ICON_SM)).text_color(muted))
-            .child(div().flex_1().text_size(px(style::font::BODY)).child(label))
+            .child(div().flex_1().text_size(px(style::font::PX_12_5)).child(label))
             .when_some(value, |this, v| {
                 this.child(
                     div()
                         .font_family(mono)
-                        .text_size(px(style::font::LABEL))
+                        .text_size(px(style::font::PX_11))
                         .text_color(faint)
                         .child(v),
                 )
@@ -701,7 +701,7 @@ impl ToolCard {
             .py(px(9.))
             .border_b_1()
             .border_color(row_border)
-            .text_size(px(style::font::TIP))
+            .text_size(px(style::font::PX_11))
             .text_color(muted)
             .child(
                 Icon::empty()
@@ -724,13 +724,13 @@ impl ToolCard {
         let list: AnyElement = match &self.releases {
             ReleasesState::NotLoaded | ReleasesState::Loading => div()
                 .p_2()
-                .text_size(px(style::font::BODY))
+                .text_size(px(style::font::PX_12_5))
                 .text_color(muted)
                 .child("加载版本中…")
                 .into_any_element(),
             ReleasesState::Err(e) => div()
                 .p_2()
-                .text_size(px(style::font::BODY))
+                .text_size(px(style::font::PX_12_5))
                 .text_color(danger)
                 .child(SharedString::from(format!("加载失败：{e}")))
                 .into_any_element(),
@@ -739,7 +739,7 @@ impl ToolCard {
                 if shown.is_empty() {
                     div()
                         .p_2()
-                        .text_size(px(style::font::BODY))
+                        .text_size(px(style::font::PX_12_5))
                         .text_color(muted)
                         .child("暂无版本")
                         .into_any_element()
@@ -825,7 +825,7 @@ impl ToolCard {
         // 右侧操作区。
         let actions: AnyElement = if is_current {
             div()
-                .text_size(px(style::font::LABEL))
+                .text_size(px(style::font::PX_11))
                 .text_color(muted)
                 .child("当前版本")
                 .into_any_element()
@@ -884,7 +884,7 @@ impl ToolCard {
                                 div()
                                     .font_family(mono)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .child(tag),
                             )
                             .when_some(badge, |this, b| this.child(b)),
@@ -892,7 +892,7 @@ impl ToolCard {
                     .when(!meta.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_size(px(style::font::MICRO))
+                                .text_size(px(style::font::PX_10))
                                 .text_color(crate::ui::style::faint(theme))
                                 .child(SharedString::from(meta)),
                         )
@@ -1116,7 +1116,7 @@ impl ToolCard {
             )
             .child(
                 div()
-                    .text_size(px(style::font::LABEL))
+                    .text_size(px(style::font::PX_11))
                     .text_color(muted)
                     .child("完整字段、目标程序选择和资源匹配预览在编辑表单中处理。"),
             )
@@ -1404,13 +1404,13 @@ fn panel_phead(
             this.child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(style::font::BODY))
+                    .text_size(px(style::font::PX_12_5))
                     .child(label),
             )
             .when_some(sub, |this, s| {
                 this.child(
                     div()
-                        .text_size(px(style::font::LABEL))
+                        .text_size(px(style::font::PX_11))
                         .text_color(faint)
                         .child(s),
                 )
@@ -1424,7 +1424,7 @@ fn placeholder(text: &str, muted: Hsla) -> AnyElement {
     div()
         .px(px(13.))
         .py(px(11.))
-        .text_size(px(style::font::BODY))
+        .text_size(px(style::font::PX_12_5))
         .text_color(muted)
         .child(text.to_string())
         .into_any_element()
@@ -1435,7 +1435,7 @@ fn placeholder_err(text: String, danger: Hsla) -> AnyElement {
     div()
         .px(px(13.))
         .py(px(11.))
-        .text_size(px(style::font::BODY))
+        .text_size(px(style::font::PX_12_5))
         .text_color(danger)
         .child(SharedString::from(text))
         .into_any_element()
@@ -1449,7 +1449,7 @@ fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -
         .child(
             div()
                 .w(px(64.))
-                .text_size(px(style::font::LABEL))
+                .text_size(px(style::font::PX_11))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -1457,7 +1457,7 @@ fn summary_row(label: &'static str, value: String, cx: &mut Context<ToolCard>) -
             div()
                 .flex_1()
                 .truncate()
-                .text_size(px(style::font::BODY))
+                .text_size(px(style::font::PX_12_5))
                 .font_family(theme.mono_font_family.clone())
                 .child(value),
         )
@@ -1491,7 +1491,7 @@ fn tag_mini(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
         .py(px(0.5))
         .rounded(px(7.))
         .bg(tint.bg)
-        .text_size(px(style::font::TAG))
+        .text_size(px(style::font::PX_9))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tint.fg)
         .child(label.into())

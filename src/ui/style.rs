@@ -181,29 +181,27 @@ pub mod ctxmenu {
     pub const EDGE_PAD: f32 = 6.;
 }
 
-/// 字号语义档 —— UI 全局**唯一字号来源**。按「用途语义」命名（而非像素值），
-/// 调用点表达意图、字号体系可整体微调。对齐 `design/my.html` 的字号分布。
+/// 字号档 —— UI 全局**唯一字号来源**。对齐 `design/my.html` 的字号分布。
 ///
-/// 铁律：**所有 `.text_size(px(..))` / `.text_sm()` / `.text_xs()` 一律改用本模块常量**，
-/// 不再散落字面量或 gpui rem 档（rem 档 `text_xs≈9.75 / text_sm≈11.4 / text_base=13`
-/// 与设计的 11/12/12.5 对不齐，且随主题缩放漂移）。详见 STYLE-GUIDE §字号对照表。
+/// 命名：无特殊语义的高频档用像素值（`PX_9` / `PX_10` / `PX_11` / `PX_12_5`），
+/// 零认知负担；有决策背书或层级语义的保留语义名（`STRONG` / `SEC_H` / `PAGE_TITLE`）。
 ///
-/// 字号阶梯（my.html 实测分布：主力 11/12/12.5/13，小号 9/10/10.5，标题 16/23）：
+/// 铁律：**所有 `.text_size(px(..))` 一律改用本模块常量**，不再散落字面量或 gpui rem 档
+/// （rem 档 `text_xs≈9.75 / text_sm≈11.4 / text_base=13` 与设计的 11/12.5 对不齐，
+/// 且随主题缩放漂移）。详见 STYLE-GUIDE §字号对照表。
+///
+/// 精简史：原 10 档（TAG/BADGE/MICRO/LABEL/TIP/SECONDARY/BODY/STRONG/SEC_H/PAGE_TITLE）
+/// 中 11/11.5/12/12.5 四档只差 0.5px、语义名难记，合并为 PX_11（←LABEL+TIP）与
+/// PX_12_5（←BODY+SECONDARY）；MICRO(10.5) 并入 PX_10。详见 STYLE-GUIDE §2.4。
 pub mod font {
-    /// 超小 tag（BETA / 最新稳定 等 `tag-mini`，my.html 9px）。
-    pub const TAG: f32 = 9.;
-    /// 徽标数字（侧栏 rail badge，my.html 10px）。
-    pub const BADGE: f32 = 10.;
-    /// 极小标注：probe 方式芯片、exe 体积、meta 时间戳（my.html 10.5px）。
-    pub const MICRO: f32 = 10.5;
-    /// 标签 / chip / 次要说明文字（my.html 11px）。
-    pub const LABEL: f32 = 11.;
-    /// 提示气泡 qtip 正文（my.html 11.5px）。
-    pub const TIP: f32 = 11.5;
-    /// 次要正文：辅助说明、列表 meta、表格次要列（my.html 12px）。
-    pub const SECONDARY: f32 = 12.;
-    /// 正文默认：表单标签、卡片正文、大多数文字（my.html 12.5px）。
-    pub const BODY: f32 = 12.5;
+    /// 徽标（BETA / 最新稳定 等 `.tag-mini`，my.html 9px）。
+    pub const PX_9: f32 = 9.;
+    /// 角标数字 / 元数据时间戳 / exe 体积（my.html 10px，原 MICRO 10.5 并入此档）。
+    pub const PX_10: f32 = 10.;
+    /// 次要文字：chip / 次要说明 / 提示气泡（my.html 11px，原 TIP 11.5 并入此档）。
+    pub const PX_11: f32 = 11.;
+    /// 正文默认：表单标签、卡片正文、大多数文字（my.html 12.5px，原 SECONDARY 12 并入此档）。
+    pub const PX_12_5: f32 = 12.5;
     /// 正文强调：工具名称、版本号、表格行、对话框正文。手动定为 14px（高于 my.html 13px，
     /// 用户偏好——表格行文字更清晰）。
     pub const STRONG: f32 = 14.;
@@ -211,9 +209,6 @@ pub mod font {
     pub const SEC_H: f32 = 16.;
     /// 整页标题（`.page-title`，my.html 23px / 600）。
     pub const PAGE_TITLE: f32 = 23.;
-
-    /// 兼容旧名：chip 文字旧称 `CHIP`（= `LABEL` 11px）。新代码用 `LABEL`。
-    pub const CHIP: f32 = LABEL;
 }
 
 /// 动效 token 层 —— 把 `design/my.html` 的动效系统翻译成 Rust 侧可复用的常量与 helper，

@@ -81,7 +81,7 @@ fn display_chip(label: SharedString, border: Hsla, bg: Hsla, fg: Hsla) -> Div {
         .border_color(border)
         .bg(bg)
         .text_color(fg)
-        .text_size(px(font::LABEL))
+        .text_size(px(font::PX_11))
         .line_height(gpui::relative(1.))
         .child(label)
 }
@@ -111,7 +111,7 @@ fn selector_pill(
         .border_color(border_color)
         .bg(bg)
         .text_color(fg)
-        .text_size(px(font::SECONDARY));
+        .text_size(px(font::PX_12_5));
 
     // `.on` 激活态加粗（对齐 `.esrc button.on{font-weight:500}`）。
     if active {
@@ -133,7 +133,7 @@ fn selector_pill(
             .child(
                 div()
                     .px(px(4.))
-                    .text_size(px(font::TAG))
+                    .text_size(px(font::PX_9))
                     .rounded(px(radius::SM))
                     .bg(warn.bg)
                     .text_color(warn.fg)

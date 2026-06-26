@@ -454,7 +454,7 @@ impl AppView {
             let field = |label: &str, input: &Entity<InputState>| {
                 v_flex()
                     .gap_1()
-                    .child(div().text_size(px(style::font::BODY)).child(label.to_string()))
+                    .child(div().text_size(px(style::font::PX_12_5)).child(label.to_string()))
                     .child(Input::new(input))
             };
 
@@ -475,7 +475,7 @@ impl AppView {
                         // 路径：输入框 + 「浏览…」按钮（打开系统文件夹选择器）。
                         .child({
                             let path_input_for_btn = path_input.clone();
-                            v_flex().gap_1().child(div().text_size(px(style::font::BODY)).child("路径")).child(
+                            v_flex().gap_1().child(div().text_size(px(style::font::PX_12_5)).child("路径")).child(
                                 h_flex()
                                     .gap_2()
                                     .child(div().flex_1().child(Input::new(&path_input)))
@@ -680,7 +680,7 @@ impl AppView {
                     .py(px(6.))
                     .rounded(px(style::radius::PILL))
                     .border_1()
-                    .text_size(px(style::font::SECONDARY))
+                    .text_size(px(style::font::PX_12_5))
                     .cursor_pointer()
                     .map(|b| {
                         if active {
@@ -944,14 +944,14 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_0p5()
-                    .child(div().text_size(px(style::font::BODY)).child(label))
+                    .child(div().text_size(px(style::font::PX_12_5)).child(label))
                     .when(required, |this| {
                         // V-002: 必填星号用主题 danger token，不再硬编码红色。
-                        this.child(div().text_size(px(style::font::BODY)).text_color(danger).child("*"))
+                        this.child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*"))
                     }),
             )
             .when_some(hint, |this, h| {
-                this.child(div().text_size(px(style::font::LABEL)).text_color(muted).child(h))
+                this.child(div().text_size(px(style::font::PX_11)).text_color(muted).child(h))
             })
             .child(Input::new(input))
     }
@@ -975,14 +975,14 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_0p5()
-                    .child(div().text_size(px(style::font::BODY)).child(label))
+                    .child(div().text_size(px(style::font::PX_12_5)).child(label))
                     .when(required, |this| {
-                        this.child(div().text_size(px(style::font::BODY)).text_color(danger).child("*"))
+                        this.child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*"))
                     }),
             )
             // E-004: 安装目录提示文案。
             .when_some(hint, |this, h| {
-                this.child(div().text_size(px(style::font::LABEL)).text_color(muted).child(h))
+                this.child(div().text_size(px(style::font::PX_11)).text_color(muted).child(h))
             })
             .child(
                 h_flex()
@@ -1022,14 +1022,14 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_0p5()
-                    .child(div().text_size(px(style::font::BODY)).child("目标程序"))
+                    .child(div().text_size(px(style::font::PX_12_5)).child("目标程序"))
                     // V-002: 必填星号用 danger token。
-                    .child(div().text_size(px(style::font::BODY)).text_color(danger).child("*")),
+                    .child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*")),
             )
             // E-005: 目标程序用途提示。
             .child(
                 div()
-                    .text_size(px(style::font::LABEL))
+                    .text_size(px(style::font::PX_11))
                     .text_color(muted)
                     .child("用于读取本地版本；选错可随时改。"),
             )
@@ -1053,7 +1053,7 @@ impl AppView {
                                         .size(px(style::dims::ICON_XS))
                                         .text_color(tint.fg),
                                 )
-                                .child(div().text_size(px(style::font::LABEL)).text_color(tint.fg).child(format!(
+                                .child(div().text_size(px(style::font::PX_11)).text_color(tint.fg).child(format!(
                                     "目录里有 {} 个可执行文件，请选择一个",
                                     exes.len()
                                 ))),
@@ -1080,7 +1080,7 @@ impl AppView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .text_color(theme.muted_foreground)
                                     .child("先选好安装目录，再扫描可执行文件"),
                             ),
@@ -1105,13 +1105,13 @@ impl AppView {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(style::font::BODY))
+                                            .text_size(px(style::font::PX_12_5))
                                             .font_family(theme.mono_font_family.clone())
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(exe.name.clone()),
                                     )
                                     .child(
-                                        div().text_size(px(style::font::LABEL)).text_color(theme.muted_foreground).child(
+                                        div().text_size(px(style::font::PX_11)).text_color(theme.muted_foreground).child(
                                             format!(
                                                 "{} · {}",
                                                 exe.size.as_deref().unwrap_or("—"),
@@ -1180,14 +1180,14 @@ impl AppView {
                                                 .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_size(px(style::font::BODY))
+                                                        .text_size(px(style::font::PX_12_5))
                                                         .font_family(theme.mono_font_family.clone())
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .child(exe.name.clone()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(style::font::LABEL))
+                                                        .text_size(px(style::font::PX_11))
                                                         .text_color(theme.muted_foreground)
                                                         .child(format!(
                                                             "{} · {}",
@@ -1271,7 +1271,7 @@ impl AppView {
                                                     .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .text_size(px(style::font::BODY))
+                                                            .text_size(px(style::font::PX_12_5))
                                                             .font_family(
                                                                 theme.mono_font_family.clone(),
                                                             )
@@ -1280,14 +1280,14 @@ impl AppView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(style::font::LABEL))
+                                                            .text_size(px(style::font::PX_11))
                                                             .text_color(theme.muted_foreground)
                                                             .child(exe_sub),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(style::font::LABEL))
+                                                    .text_size(px(style::font::PX_11))
                                                     .text_color(theme.muted_foreground)
                                                     .child(
                                                         exe_size.unwrap_or_else(|| "—".to_string()),
@@ -1327,7 +1327,7 @@ impl AppView {
 
         v_flex()
             .gap_1()
-            .child(div().text_size(px(style::font::BODY)).child("本地版本"))
+            .child(div().text_size(px(style::font::PX_12_5)).child("本地版本"))
             .child(
                 div()
                     .p_3()
@@ -1355,7 +1355,7 @@ impl AppView {
                                         div()
                                             .px(px(8.))
                                             .py(px(3.))
-                                            .text_size(px(style::font::MICRO))
+                                            .text_size(px(style::font::PX_10))
                                             .rounded_full()
                                             // E-016: 使用主题 token 而非硬编码
                                             .bg(match p.method {
@@ -1387,7 +1387,7 @@ impl AppView {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_size(px(style::font::LABEL))
+                                            .text_size(px(style::font::PX_11))
                                             .text_color(theme.muted_foreground)
                                             .child(format!(
                                                 "探测于 {}",
@@ -1420,7 +1420,7 @@ impl AppView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(style::font::BODY))
+                                    .text_size(px(style::font::PX_12_5))
                                     .text_color(theme.muted_foreground)
                                     .child("尚未探测本地版本"),
                             )
@@ -1455,10 +1455,10 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_0p5()
-                    .child(div().text_size(px(style::font::BODY)).child("更新源"))
+                    .child(div().text_size(px(style::font::PX_12_5)).child("更新源"))
                     .child(
                         // V-002: 必填星号用 danger token。
-                        div().text_size(px(style::font::BODY)).text_color(theme.danger).child("*"),
+                        div().text_size(px(style::font::PX_12_5)).text_color(theme.danger).child("*"),
                     ),
             )
             .child(
@@ -1527,7 +1527,7 @@ impl AppView {
 
         v_flex()
             .gap_1()
-            .child(div().text_size(px(style::font::BODY)).child("仓库 URL"))
+            .child(div().text_size(px(style::font::PX_12_5)).child("仓库 URL"))
             .child(Input::new(&self.edit_repo_input))
             .when_some(parse_result, |this, (kind, owner, repo, repo_url)| {
                 let is_valid = !owner.is_empty();
@@ -1544,7 +1544,7 @@ impl AppView {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .text_size(px(style::font::LABEL))
+                                .text_size(px(style::font::PX_11))
                                 .text_color(tint.fg)
                                 .child(
                                     Icon::empty()
@@ -1640,7 +1640,7 @@ impl AppView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(style::font::BODY))
+                                                    .text_size(px(style::font::PX_12_5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child("高级：资源匹配规则"),
                                             ),
@@ -1664,10 +1664,10 @@ impl AppView {
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(div().text_size(px(style::font::BODY)).child("匹配规则"))
+                                        .child(div().text_size(px(style::font::PX_12_5)).child("匹配规则"))
                                         .child(
                                             div()
-                                                .text_size(px(style::font::LABEL))
+                                                .text_size(px(style::font::PX_11))
                                                 .text_color(muted)
                                                 .child("留空自动按平台匹配，或填写子串/正则覆盖"),
                                         )
@@ -1676,13 +1676,13 @@ impl AppView {
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(div().text_size(px(style::font::BODY)).child("当前平台"))
+                                        .child(div().text_size(px(style::font::PX_12_5)).child("当前平台"))
                                         .child(
                                             div()
                                                 .p_2()
                                                 .rounded(radius)
                                                 .bg(secondary)
-                                                .text_size(px(style::font::LABEL))
+                                                .text_size(px(style::font::PX_11))
                                                 .font_family(mono)
                                                 .child(if let Some(p) = &self.config.platform {
                                                     format!(
@@ -2139,7 +2139,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .text_size(px(style::font::SECONDARY))
+                            .text_size(px(style::font::PX_12_5))
                             .font_weight(FontWeight::MEDIUM)
                             .child("aForager"),
                     ),
@@ -2278,7 +2278,7 @@ impl AppView {
             .when(!active, |this| this.hover(|h| h.bg(accent.opacity(0.25))))
             // 图标。
             .child(Icon::empty().path(icon_path).size(px(style::dims::ICON_NAV)).text_color(fg))
-            .child(div().text_size(px(style::font::SECONDARY)).child(label))
+            .child(div().text_size(px(style::font::PX_12_5)).child(label))
             // 角标（外形随 `config.badge_style` 切换：sat 卫星浮标 / square 方形 / dot 圆点，
             // 对齐 my.html `html[data-badge=...] .badge`）。navitem 已 relative()，角标 absolute
             // 直接挂这里相对整格定位。白字浮在 info 蓝上、不随主题翻转，用 `gpui::white()`。
@@ -2303,7 +2303,7 @@ impl AppView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(style::font::BADGE))
+                        .text_size(px(style::font::PX_10))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(gpui::white())
                         .when(show_num, |b| {
@@ -2436,7 +2436,7 @@ impl AppView {
                     ))
                     .child(if self.config.install_dirs.is_empty() {
                         div()
-                            .text_size(px(style::font::BODY))
+                            .text_size(px(style::font::PX_12_5))
                             .text_color(faint)
                             .child("（暂无目录，请先到「库」页面添加）")
                             .into_any_element()
@@ -2537,7 +2537,7 @@ impl AppView {
                     // `.dpath`：mono 12 muted，省略号（单行不换行）。
                     div()
                         .font_family("monospace")
-                        .text_size(px(style::font::SECONDARY))
+                        .text_size(px(style::font::PX_12_5))
                         .text_color(muted)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -2549,7 +2549,7 @@ impl AppView {
                     dbody = dbody.child(
                         div()
                             .mt(px(2.))
-                            .text_size(px(style::font::LABEL))
+                            .text_size(px(style::font::PX_11))
                             .text_color(faint)
                             .child(SharedString::from(desc)),
                     );
@@ -2762,7 +2762,7 @@ impl AppView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(style::font::BODY))
+                                            .text_size(px(style::font::PX_12_5))
                                             .text_color(muted)
                                             .child(desc),
                                     ),
@@ -2809,7 +2809,7 @@ fn page_title(text: &'static str) -> Div {
 fn page_sub(text: &'static str, muted: gpui::Hsla) -> Div {
     div()
         .mb(px(18.))
-        .text_size(px(style::font::BODY))
+        .text_size(px(style::font::PX_12_5))
         .text_color(muted)
         .line_height(relative(1.55))
         .child(text)
@@ -2828,7 +2828,7 @@ fn sec_h(text: &'static str) -> Div {
 fn sec_d(text: &'static str, muted: gpui::Hsla) -> Div {
     div()
         .mb(px(10.))
-        .text_size(px(style::font::SECONDARY))
+        .text_size(px(style::font::PX_12_5))
         .text_color(muted)
         .line_height(relative(1.5))
         .child(text)
@@ -2838,7 +2838,7 @@ fn sec_d(text: &'static str, muted: gpui::Hsla) -> Div {
 fn page_note(text: &'static str, faint: gpui::Hsla) -> Div {
     div()
         .mt(px(18.))
-        .text_size(px(style::font::TIP))
+        .text_size(px(style::font::PX_11))
         .text_color(faint)
         .line_height(relative(1.5))
         .child(text)
@@ -2918,7 +2918,7 @@ fn render_toast(toast: &ToastMsg, cx: &App) -> AnyElement {
         .rounded(px(20.))
         .bg(theme.primary)
         .text_color(theme.primary_foreground)
-        .text_size(px(style::font::BODY))
+        .text_size(px(style::font::PX_12_5))
         .shadow_md()
         .child(
             Icon::empty()
@@ -3019,7 +3019,7 @@ fn render_asset_preview(
         .bg(tint.bg)
         .border_1()
         .border_color(tint.border)
-        .text_size(px(style::font::LABEL))
+        .text_size(px(style::font::PX_11))
         .text_color(tint.fg)
         .child(
             h_flex()

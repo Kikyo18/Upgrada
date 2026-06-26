@@ -646,7 +646,7 @@ impl ToolTableDelegate {
             .border_b_1()
             .border_color(border)
             .text_color(head_fg)
-            .text_size(px(style::font::SECONDARY));
+            .text_size(px(style::font::PX_12_5));
         for (i, label) in headers.iter().enumerate() {
             // my.html `thead th .col-resize`：列右缘「居中短握把」。基态 3×16 border 色矮圆角条；
             // hover/拖拽该列时按减速曲线平滑过渡到 60% 高 + info 蓝 + 发光环（见 grip_pill）。
@@ -1147,7 +1147,7 @@ impl ToolTableDelegate {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(style::font::BODY))
+                    .text_size(px(style::font::PX_12_5))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name.clone()),
             )
@@ -1156,7 +1156,7 @@ impl ToolTableDelegate {
                     .items_center()
                     .gap_1()
                     .font_family(mono.clone())
-                    .text_size(px(style::font::LABEL))
+                    .text_size(px(style::font::PX_11))
                     .text_color(muted)
                     .map(|el| {
                         if is_idle {
@@ -1466,7 +1466,7 @@ fn ctx_item(
         .when_some(kbd, |el, k| {
             el.child(
                 div()
-                    .text_size(px(style::font::MICRO))
+                    .text_size(px(style::font::PX_10))
                     .text_color(muted.opacity(0.7))
                     .child(k),
             )
@@ -1774,7 +1774,7 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
                     .py(px(2.))
                     .bg(code_tint.bg)
                     .font_family(mono.clone())
-                    .text_size(px(style::font::SECONDARY))
+                    .text_size(px(style::font::PX_12_5))
                     .text_color(fg)
                     .child(SharedString::from(line.to_string())),
             );
@@ -1817,7 +1817,7 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
                     .border_l_2()
                     .border_color(quote_border)
                     .pl(px(8.))
-                    .text_size(px(style::font::SECONDARY))
+                    .text_size(px(style::font::PX_12_5))
                     .text_color(muted)
                     .child(SharedString::from(text)),
             );
@@ -1850,7 +1850,7 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(style::font::SECONDARY))
+                            .text_size(px(style::font::PX_12_5))
                             .text_color(fg)
                             .child(SharedString::from(strip_inline_marks(body))),
                     ),
@@ -1862,7 +1862,7 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
         col = col.child(
             div()
                 .w_full()
-                .text_size(px(style::font::SECONDARY))
+                .text_size(px(style::font::PX_12_5))
                 .text_color(fg)
                 .child(SharedString::from(strip_inline_marks(trimmed))),
         );
