@@ -935,7 +935,7 @@ impl ToolTableDelegate {
                         .into_any_element()
                 }
             }
-            3 => render_status(&row.status, row_ix, cx),
+            3 => render_status(&row.status, cx),
             4 => {
                 // my.html `.checked`：12px muted；未检查（null）→ faint 文字「从未」（非「—」）。
                 // 存的是绝对 UTC 串，展示时转相对时间（2 小时前 / 昨天 / 3 天前），对齐 my.html rows.checked。
@@ -1583,8 +1583,8 @@ fn row_enter(ix: usize, row: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-/// 状态列：下载时用进度条；其余用「彩色圆点 + 文案」。`UpdateAvailable` 的圆点带呼吸脉冲。
-fn render_status(s: &ToolStatus, row_ix: usize, cx: &App) -> AnyElement {
+/// 状态列：下载时用进度条；其余用「彩色圆点 + 文案」。
+fn render_status(s: &ToolStatus, cx: &App) -> AnyElement {
     if let ToolStatus::Downloading { received, total } = s {
         let pct = if *total > 0 {
             (*received as f32) * 100.0 / (*total as f32)
@@ -1600,29 +1600,21 @@ fn render_status(s: &ToolStatus, row_ix: usize, cx: &App) -> AnyElement {
     }
 
     let theme = cx.theme();
-    // 圆点配色 + 是否脉冲：idle=弱化、检查/解压/有更新=info、已最新=success、错误=danger。
-    let (color, pulse) = match s {
-        ToolStatus::Idle => (theme.muted_foreground, false),
-        ToolStatus::Checking | ToolStatus::Extracting => (theme.info, false),
-        ToolStatus::UpdateAvailable => (theme.info, true),
-        ToolStatus::UpToDate => (theme.success, false),
-        ToolStatus::Error(_) => (theme.danger, false),
+    // 圆点配色：idle=弱化、检查/解压/有更新=info、已最新=success、错误=danger。
+    let color = match s {
+        ToolStatus::Idle => theme.muted_foreground,
+        ToolStatus::Checking | ToolStatus::Extracting => theme.info,
+        ToolStatus::UpdateAvailable => theme.info,
+        ToolStatus::UpToDate => theme.success,
+        ToolStatus::Error(_) => theme.danger,
         ToolStatus::Downloading { .. } => unreachable!("已在上方处理"),
     };
 
-    let dot = div().size(px(7.)).rounded_full().bg(color);
-    let dot = if pulse {
-        dot.with_animation(
-            ("status-pulse", row_ix),
-            Animation::new(style::motion::dur::PULSE)
-                .repeat()
-                .with_easing(pulsating_between(0.35, 1.0)),
-            |this, delta| this.opacity(delta),
-        )
-        .into_any_element()
-    } else {
-        dot.into_any_element()
-    };
+    let dot = div()
+        .size(px(7.))
+        .rounded_full()
+        .bg(color)
+        .into_any_element();
 
     h_flex()
         .gap_2()

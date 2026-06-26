@@ -228,8 +228,8 @@ pub mod font {
 /// - **动效时长一律取 `motion::dur::*`**，不要再写裸 `Duration::from_millis(..)`。
 /// - **减速进场/出场曲线一律 `motion::ease_primary()`**（喂 `with_easing`）或
 ///   `motion::ease_primary_value(t)`（逐帧管线直接调用），不要再直接 `ease_out_quint()`/手写近似。
-/// - 对称过渡用 gpui 内置 `ease_in_out`、呼吸循环用 `pulsating_between`（二者经 `use gpui::*` 取用，
-///   本模块不重包装，仅在 STYLE-GUIDE 配方表登记何时用谁）。
+/// - 对称过渡用 gpui 内置 `ease_in_out`（经 `use gpui::*` 取用，本模块不重包装，
+///   仅在 STYLE-GUIDE 配方表登记何时用谁）。
 pub mod motion {
     /// 命名时长刻度 —— 归纳 `my.html` 各动效的数值成命名常量，**不改任何数值**，仅命名。
     /// 单位 ms。来源逐条对照 `my.html` 注释。
@@ -262,8 +262,6 @@ pub mod motion {
         pub const NAV_PILL: Duration = Duration::from_millis(220);
         /// 列宽 grip pill 过渡（图纸 `--col-resize` .18s）。
         pub const GRIP: Duration = Duration::from_millis(180);
-        /// 状态圆点呼吸（`@keyframes pulse` 1.6s 循环）。
-        pub const PULSE: Duration = Duration::from_millis(1600);
 
         // —— 自主设计的「存在感」转场时长（图纸无；故意比 my.html 的微过渡更长，让动作看得见）——
         /// 应用启动整体内容入场（淡入 + 上浮）。
