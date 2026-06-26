@@ -101,8 +101,10 @@ pub struct ToolCard {
     releases: ReleasesState,
     /// 日志面板当前选中的版本 tag。
     notes_tag: Option<String>,
-    /// 当前激活（hover 中）的 `?` 提示（即时悬停提示用；`None`=无）。
+    /// 当前激活（hover 中）的 `?` 提示（`None`=无）。
     active_hint: Option<ActiveHint>,
+    /// hover 防抖序号：每次 hover 进入/离开自增；延时 task 捕获进入时的值，到点比对未变才显示。
+    pending_hint: usize,
     /// qtip 气泡进场动画序号：每次激活新提示 +1，作为 `with_animation` id 触发重播。
     hint_seq: usize,
     /// 各 `?` 的窗口坐标 bounds（canvas 测量回写，用于把气泡置顶定位）。
@@ -141,6 +143,15 @@ impl HelpHintHost for ToolCard {
     fn hint_bounds(&self, key: &str) -> Option<Bounds<Pixels>> {
         self.hint_bounds.get(key).copied()
     }
+
+    fn bump_pending_hint(&mut self) -> usize {
+        self.pending_hint = self.pending_hint.wrapping_add(1);
+        self.pending_hint
+    }
+
+    fn pending_hint(&self) -> usize {
+        self.pending_hint
+    }
 }
 
 impl ToolCard {
@@ -161,6 +172,7 @@ impl ToolCard {
             releases: ReleasesState::NotLoaded,
             notes_tag: None,
             active_hint: None,
+            pending_hint: 0,
             hint_seq: 0,
             hint_bounds: HashMap::new(),
             card_bounds: None,

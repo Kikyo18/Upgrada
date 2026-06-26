@@ -1,7 +1,9 @@
-//! 即时 `?` 帮助提示。
+//! `?` 帮助提示（带 hover 防抖）。
 //!
-//! 这是项目级的帮助提示控件：显式 `?` 表示用户主动要解释，所以必须 0 延迟显示。
-//! 普通按钮提示仍可使用 GPUI / gpui-component 的默认 tooltip 行为。
+//! 这是项目级的帮助提示控件。鼠标移上 `?` 后**停留 `motion::dur::HELP_HINT`（200ms）才显示**，
+//! 快速划过不触发——避免鼠标扫过一排 `?` 时气泡连环闪现。防抖用宿主上的「待显示序号」做取消：
+//! hover 进入/离开都自增序号，延时 task 捕获进入时的序号，到点比对相等才显示（对齐 my.html 的
+//! `HOVER_DELAY` setTimeout 实现）。普通按钮提示仍可用 GPUI / gpui-component 的默认 tooltip 行为。
 //!
 //! **置顶要点（gpui paint 序）**：gpui `Style::paint` 把 **border 画在子元素之后**
 //! （`style.rs`：先 background → continuation(children) → border quad）。所以**祖先容器的
@@ -41,9 +43,14 @@ pub trait HelpHintHost {
     fn set_hint_bounds(&mut self, key: &'static str, bounds: Bounds<Pixels>);
     /// 取某个 `?` 的已测 bounds。
     fn hint_bounds(&self, key: &str) -> Option<Bounds<Pixels>>;
+    /// hover 防抖序号：每次 hover 进入/离开都自增并返回新值。延时 task 捕获进入时的序号，
+    /// 到点比对——若仍相等说明这段时间内没移开/没换 `?`，才真正显示（划过即取消）。
+    fn bump_pending_hint(&mut self) -> usize;
+    /// 当前 hover 防抖序号，供延时 task 到点判定是否已被后续 hover 事件覆盖。
+    fn pending_hint(&self) -> usize;
 }
 
-/// 渲染一个 0 延迟的 `?` 帮助提示钮（**不含气泡**，气泡由宿主置顶渲染）。
+/// 渲染一个带 hover 防抖的 `?` 帮助提示钮（**不含气泡**，气泡由宿主置顶渲染）。
 ///
 /// `?` 内挂一个 `canvas` 在 prepaint 时把自身窗口 bounds 回写宿主（与 gpui-component
 /// Popover 记录 trigger_bounds 同款手法），供宿主据此定位气泡。hover 翻 `active_hint`。
@@ -78,6 +85,11 @@ where
         .border_1()
         .border_color(border)
         .text_size(px(style::font::PX_10))
+        // 对齐 my.html `.qmark` 的 `line-height:1`：收紧文本盒到字号本身，
+        // 让 flex 的 items_center/justify_center 能把 `?` 在 15px 圆里几何居中。
+        // 缺它则文本盒按字体默认行高(~1.2-1.4)偏高，`?` 看起来偏上不居中
+        // （同 root_view 角标数字居中的处理，见那里的历史教训注释）。
+        .line_height(relative(1.))
         .font_weight(FontWeight::BOLD)
         .text_color(muted)
         .cursor_pointer()
@@ -103,15 +115,31 @@ where
         )
         .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
             if *hovered {
-                this.set_active_hint(Some(ActiveHint {
-                    key,
-                    text,
-                    placement,
-                }));
-            } else if this.active_hint().map(|h| h.key) == Some(key) {
-                this.set_active_hint(None);
+                // hover 进入：不立即显示，起一个 HELP_HINT 延时 task 做防抖（划过不触发）。
+                // 捕获本次进入的序号；到点若序号未被后续 hover 事件（移开/换 `?`）覆盖才显示。
+                let my_seq = this.bump_pending_hint();
+                cx.spawn(async move |host, cx| {
+                    smol::Timer::after(style::motion::dur::HELP_HINT).await;
+                    let _ = host.update(cx, |host, cx| {
+                        if host.pending_hint() == my_seq {
+                            host.set_active_hint(Some(ActiveHint {
+                                key,
+                                text,
+                                placement,
+                            }));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                // hover 离开：自增序号让在途 pending task 作废；若已显示的是本 `?` 则隐藏。
+                this.bump_pending_hint();
+                if this.active_hint().map(|h| h.key) == Some(key) {
+                    this.set_active_hint(None);
+                    cx.notify();
+                }
             }
-            cx.notify();
         }))
 }
 

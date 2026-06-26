@@ -247,6 +247,9 @@ pub mod motion {
         pub const CHEVRON: Duration = Duration::from_millis(200);
         /// `?` 气泡进场（`.qtip` .14s）。
         pub const QTIP: Duration = Duration::from_millis(140);
+        /// `?` 帮助提示 hover 防抖延迟（my.html `HOVER_DELAY` 200ms）：鼠标停留够久才显示，
+        /// 快速划过不触发。非动画时长，是「延迟显示」的等待窗口，登记于此沿用同一取值来源。
+        pub const HELP_HINT: Duration = Duration::from_millis(200);
         /// ⋯ 弹卡面板高度形变（`.pop-nav` .28s）。
         pub const POP_NAV: Duration = Duration::from_millis(280);
         /// ⋯ 弹卡面板横滑（`.pop-track` .3s）。
