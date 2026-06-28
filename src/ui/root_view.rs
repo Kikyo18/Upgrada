@@ -254,6 +254,13 @@ pub struct AppView {
     /// `edit_modal_seq` 与 `edit_modal_closing` 的 `with_animation` 方案——见 `ModalAnim` 文档。
     /// 关闭时 retarget(0)，progress 落回 0 即在渲染中触发真正卸载（不再用 seq 改 id，故子树滚动状态全程稳定不丢）。
     modal_anim: ModalAnim,
+    /// 编辑模态相对「居中基准」的拖拽偏移（px）。卡片用 flex 居中，此偏移叠加在 `relative` 定位上，
+    /// 把卡片从屏幕中心搬走。每次打开模态复位为 (0,0)。
+    modal_offset: (f32, f32),
+    /// 标题栏拖拽进行中的状态：`(起始鼠标 x, 起始鼠标 y, 起始 offset_x, 起始 offset_y)`。
+    /// 由头部 `on_mouse_down` 置位，根层 `on_mouse_move` 更新 `modal_offset`，`on_mouse_up` 清空。
+    /// 与列宽拖拽同构（见根视图 `dragging_col` 一段）。
+    modal_dragging: Option<(f32, f32, f32, f32)>,
     edit_name_input: Entity<InputState>,
     edit_dir_input: Entity<InputState>,
     edit_repo_input: Entity<InputState>,
@@ -411,6 +418,8 @@ impl AppView {
             table_host,
             show_edit_modal: false,
             modal_anim: ModalAnim::idle(),
+            modal_offset: (0.0, 0.0),
+            modal_dragging: None,
             edit_tool_idx: None,
             edit_name_input,
             edit_dir_input,
@@ -836,6 +845,9 @@ impl AppView {
         let radius_lg = theme.radius_lg;
         let overlay = theme.overlay;
 
+        // 标题栏拖拽产生的相对「居中基准」偏移；叠加在动画 dy 之上，把卡片从屏幕中心搬走。
+        let (drag_dx, drag_dy) = self.modal_offset;
+
         // 由统一 progress（0=关闭 1=打开，step 已含 ease_primary）算卡片 opacity/位移、遮罩压暗、
         // pill 融色。打开时 p:0→1、关闭时 p:1→0；两向各自错峰（保留方案 E 调好的观感），中途反向
         // 因 progress 连续故平滑续接、不跳变。
@@ -888,14 +900,31 @@ impl AppView {
                         cx.stop_propagation();
                     })
                     // 头部：标题 + 来源 chip + 关闭按钮（flex-none，自然高度常驻）。
+                    // 整条头部即拖拽手柄：按下记起点 → 根层 on_mouse_move 更新 modal_offset。
+                    // 与列宽拖拽同构（见 render 末尾 modal_dragging 一段）。
                     .child(
                         h_flex()
+                            .id("edit-modal-titlebar")
                             .flex_shrink_0()
                             .justify_between()
                             .items_center()
                             .p_4()
                             .border_b_1()
                             .border_color(border)
+                            .cursor_move()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                                    let (ox, oy) = this.modal_offset;
+                                    this.modal_dragging = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        ox,
+                                        oy,
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -966,7 +995,9 @@ impl AppView {
                     // 卡片 opacity 与遮罩 alpha，关闭时二者同步回落，卡片淡出时遮罩也在变亮，白透的恒是
                     // 渐亮的背景，不会「白+暗=灰」（逐图元 alpha 相乘的物理本质，见 ModalAnim 注释）。
                     .opacity(card_opacity)
-                    .top(px(card_dy))
+                    // 居中基准上叠加：动画位移 card_dy（纵向）+ 标题栏拖拽偏移 modal_offset。
+                    .left(px(drag_dx))
+                    .top(px(card_dy + drag_dy))
                     .relative(),
             )
     }
@@ -2133,6 +2164,9 @@ impl AppView {
     ) {
         self.edit_tool_idx = tool_idx;
         self.show_edit_modal = true;
+        // 每次打开都复位拖拽偏移：卡片回到屏幕居中基准。
+        self.modal_offset = (0.0, 0.0);
+        self.modal_dragging = None;
         // 进场：目标进度设为 1。若上一次关闭动画未播完就重新打开，retarget 会从眼下 progress
         // 平滑续接到 1（不跳变）；若已完全关闭（progress=0）则从头淡入。
         self.modal_anim.retarget(1.0);
@@ -3520,6 +3554,27 @@ impl Render for AppView {
                             .table
                             .update(cx, |t, _cx| t.delegate_mut().end_col_drag());
                         if was {
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
+            // 编辑模态标题栏拖拽中：根层接 mouse_move 更新 modal_offset、mouse_up 收尾（轨迹离开
+            // 标题栏也能接住）。仅在拖拽时挂、空闲零开销。与列宽拖拽同构。
+            .when(self.modal_dragging.is_some(), |root| {
+                root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    if let Some((start_x, start_y, base_x, base_y)) = this.modal_dragging {
+                        this.modal_offset = (
+                            base_x + (f32::from(ev.position.x) - start_x),
+                            base_y + (f32::from(ev.position.y) - start_y),
+                        );
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        if this.modal_dragging.take().is_some() {
                             cx.notify();
                         }
                     }),
