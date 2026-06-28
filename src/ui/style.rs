@@ -390,8 +390,8 @@ pub mod motion {
     /// 落到 `.top(px)`（负方向上移）；下移收敛进场（toast）用 `(1.0 - delta) * OFFSET`（正方向下移）。
     /// `OFFSET` 只给绝对量，方向由调用方按动画性质写。
     pub mod offset {
-        /// 右键菜单进场上移（自主设计：纯滑入，从上方 10px 收敛——比图纸 4px 大，滑入看得见）。
-        pub const CTX_MENU: f32 = 10.;
+        /// 右键菜单进场上移（对齐 my.html `ctxin` translateY(-4px)；配合 opacity 淡入还原浮现感）。
+        pub const CTX_MENU: f32 = 4.;
         /// exe / set 下拉进场上移（自主设计：纯滑入，从上方 10px 收敛）。
         pub const DROPDOWN: f32 = 10.;
         /// 编辑模态对话框进场上移（`.edit-dlg` translateY(-6px)）。

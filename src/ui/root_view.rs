@@ -3395,8 +3395,7 @@ impl AppView {
                     }),
                 )
                 // 菜单按光标处绝对定位（吞掉自身 mouse_down，避免冒泡到捕获层立即关闭）。
-                // ctxin 进场：淡入 + 轻微上移收敛（对齐 my.html `@keyframes ctxin` .12s；
-                // gpui 不暴露元素级 scale，故省去 scale(.97)，只做 opacity + translateY(-4px→0)）。
+                // ctxin 进场：淡入 + 轻微上移收敛（对齐 my.html `@keyframes ctxin` .12s）。
                 // 动画 id 含坐标——每次在新位置打开即重播（光标位置变化触发新 ElementId）。
                 .child(
                     div()
@@ -3413,9 +3412,23 @@ impl AppView {
                             Animation::new(style::motion::dur::CTX_MENU)
                                 .with_easing(style::motion::ease_primary()),
                             move |this, delta| {
-                                // 不透明 popover 只滑入、不做 opacity 淡入——避免与背后表格内容
-                                // 混合褪色（与编辑模态对话框同一原则）。从光标上方 CTX_MENU 滑落到位。
-                                this.top(px(y + (1.0 - delta) * -style::motion::offset::CTX_MENU))
+                                // 淡入 + 上移收敛，对齐 my.html `@keyframes ctxin`。120ms ease-out 下，
+                                // 低 opacity 的「透底」一闪而过不可感知（my.html 同为不透明 popover，
+                                // 实证可接受），故复用图纸 4px 微位移而非此前补偿性的加大位移。
+                                //
+                                // TODO(gpui-scale): 补 scale(.97→1) 微缩放通道，完整复刻 my.html ctxin。
+                                //   原因：my.html 进场是「淡入 + 微缩放 + 上移」三合一浮现，目前缺 scale，
+                                //     菜单只「滑入」、少了那一点「啵地弹出放大」的浮现质感。
+                                //   为何缺：gpui 0.2.2 的元素级 transform 只长在 Svg 上（svg.rs
+                                //     `with_transformation`），Div/Styled 无任何 scale/transform API——
+                                //     引擎硬限制，非本项目可绕过（用尺寸/padding 模拟会触发逐帧重排且失真）。
+                                //   何时做：上游通用元素 transform 落地后（社区已有实现，见 zed
+                                //     discussion #53306「transform group」——截至 2026-06 仍是未合并的个人
+                                //     fork 分支，未进任何 gpui release）。待其合并发布、且项目解除 gpui 0.2.2
+                                //     锁定时，在此追加 `.with_transformation(scale 0.97→1.0)`（中心为原点）。
+                                //   目标效果：delta 0→1 时 scale 0.97→1.0，与 opacity/位移同曲线同时长收敛。
+                                this.opacity(delta)
+                                    .top(px(y + (1.0 - delta) * -style::motion::offset::CTX_MENU))
                             },
                         ),
                 )
