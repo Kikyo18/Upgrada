@@ -6,6 +6,7 @@ pub mod local_probe;
 pub mod local_version;
 pub mod models;
 pub mod platform;
+pub mod release_notes;
 pub mod source;
 pub mod timefmt;
 pub mod version;

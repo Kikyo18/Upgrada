@@ -12,7 +12,9 @@ use gpui_component::{
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
-use crate::core::{config, downloader, extractor, github, local_probe, source, timefmt, version};
+use crate::core::{
+    config, downloader, extractor, github, local_probe, release_notes, source, timefmt, version,
+};
 use crate::ui::btn::btn;
 use crate::ui::root_view::{AppView, ToastKind};
 use crate::ui::src_chip::{SrcChipVariant, src_chip};
@@ -41,6 +43,28 @@ use crate::ui::tool_card::ToolCard;
 pub enum Mode {
     Check,
     Update,
+}
+
+/// 表格渲染宿主 view。
+///
+/// AppView 只挂载这个薄包装并启用 `AnyView::cached`；真正的表格状态仍在
+/// `TableState<ToolTableDelegate>` 里。这样弹卡动画每帧 notify ToolCard/AppView 时，
+/// 如果表格本身没有变化，GPUI 可以复用上一帧表格 layout/paint，避免整表陪跑重建。
+pub struct TableHost {
+    table: Entity<TableState<ToolTableDelegate>>,
+}
+
+impl TableHost {
+    pub fn new(table: Entity<TableState<ToolTableDelegate>>) -> Self {
+        Self { table }
+    }
+}
+
+impl Render for TableHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.table
+            .update(cx, |t, cx| t.delegate_mut().render_table(window, cx))
+    }
 }
 
 #[derive(Clone)]
@@ -1633,116 +1657,6 @@ fn render_status(s: &ToolStatus, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// 清洗 release notes markdown，**防止 gpui-component 渲染器在 Windows ~1MB 主线程栈上栈溢出崩溃**。
-///
-/// 根因：`TextView::markdown` 的渲染走 `node::render_block`/`render_list_item` 递归（无深度上限），
-/// 叠加 gpui 自身的布局递归，深嵌套/超长/含原始 HTML 的 notes 会把主线程栈撑爆（`0xC000041D`）。
-/// 解析与渲染都在主线程内部进行、无法外部拦截，故只能在喂进去之前先「拆弹」：
-/// 1. 限制总长度（GitHub notes 极少超过 24KB，超出截断）。
-/// 2. 压平列表/引用的嵌套缩进（深嵌套是递归的主要触发源）。
-/// 3. 剥除原始 HTML 标签（`<details>`/嵌套 `<div>` 会触发第二条递归引擎 html5ever）。
-pub(crate) fn sanitize_release_notes(raw: &str) -> String {
-    const MAX_LEN: usize = 24 * 1024; // GitHub notes 极少超过此长度
-    const MAX_INDENT: usize = 8; // 列表嵌套缩进上限（空格数）
-    const MAX_QUOTES: usize = 2; // 引用嵌套深度上限
-
-    // 按字符边界安全截断（不在多字节中间切断）。
-    let raw = if raw.len() > MAX_LEN {
-        let mut end = MAX_LEN;
-        while end > 0 && !raw.is_char_boundary(end) {
-            end -= 1;
-        }
-        &raw[..end]
-    } else {
-        raw
-    };
-
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        // 1) 压平前导缩进（嵌套列表）到 MAX_INDENT。
-        let indent = line.len() - line.trim_start().len();
-        let body = &line[indent..];
-        let clamped = indent.min(MAX_INDENT);
-
-        // 2) 压平引用深度（"> > > ..."）。
-        let mut rest = body;
-        let mut quotes = 0usize;
-        while let Some(r) = rest.strip_prefix('>') {
-            quotes += 1;
-            rest = r.strip_prefix(' ').unwrap_or(r);
-        }
-        let quotes = quotes.min(MAX_QUOTES);
-
-        for _ in 0..clamped {
-            out.push(' ');
-        }
-        for _ in 0..quotes {
-            out.push_str("> ");
-        }
-        // 3) 剥除原始 HTML 标签（含 `<...>` 的尖括号片段），避免 html5ever 递归引擎。
-        out.push_str(&strip_html_tags(rest));
-        out.push('\n');
-    }
-    out
-}
-
-/// 剥除一行里的 HTML 标签（`<...>` 片段），保留标签外的文本。用于 release notes 清洗。
-fn strip_html_tags(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut depth = 0usize;
-    for ch in line.chars() {
-        match ch {
-            '<' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// 剥除行内 markdown 标记（`**bold**` / `*it*` / `` `code` `` / `[text](url)`），只留可读文本。
-/// 纯文本渲染器用——我们不渲染富文本，但要去掉这些标记符号免得满屏 `**`/反引号。
-fn strip_inline_marks(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            // `**` / `*` / `` ` `` / `_` 强调标记：跳过标记符本身，保留中间文本。
-            b'*' | b'`' | b'_' | b'~' => {
-                i += 1;
-            }
-            // `[text](url)` → 只保留 text。
-            b'[' => {
-                if let Some(close) = line[i + 1..].find(']') {
-                    let text = &line[i + 1..i + 1 + close];
-                    out.push_str(text);
-                    let after = i + 1 + close + 1;
-                    // 跳过紧随的 `(...)` 链接目标。
-                    if line[after..].starts_with('(')
-                        && let Some(paren) = line[after..].find(')')
-                    {
-                        i = after + paren + 1;
-                        continue;
-                    }
-                    i = after;
-                    continue;
-                }
-                out.push('[');
-                i += 1;
-            }
-            _ => {
-                // 按字符边界推进（多字节 UTF-8 安全）。
-                let ch = line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
 /// 把 release notes（markdown）渲染成**扁平纯文本视图**，**根除 `TextView::markdown` 的栈溢出**。
 ///
 /// 背景：gpui-component 0.5.1 的 markdown 渲染走 `node::render_block`/`render_list_item` 无深度上限
@@ -1750,10 +1664,9 @@ fn strip_inline_marks(line: &str) -> String {
 /// 库版本锁定不能改，清洗输入也拦不全。故彻底绕开它：按行解析成扁平 `v_flex`，每行一个 `div`
 /// （兄弟节点是**迭代**不是递归，gpui 文本布局对单行也是迭代的），稳定性优先。
 ///
-/// 代价：失去富文本（加粗/链接高亮/可选中复制）。release notes 是锦上添花，纯文本完全可读，
-/// 权衡下取稳。保留的层次：标题加粗放大、列表带 • 前缀与缩进、引用左竖线 + 弱化、代码等宽浅底。
-pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
-    let cleaned = sanitize_release_notes(raw);
+/// 代价：失去富文本（加粗/链接高亮/可选中复制）。解析已经在 `core::release_notes`
+/// 预处理完成，render 只遍历 span 建元素，避免弹卡滑动动画每帧重复扫描字符串。
+pub(crate) fn render_release_notes_body(spans: &[release_notes::NoteSpan], cx: &App) -> AnyElement {
     let theme = cx.theme();
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
@@ -1763,117 +1676,80 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
     let quote_border = theme.border;
 
     let mut col = v_flex().gap(px(3.)).w_full();
-    let mut in_code = false;
 
-    for line in cleaned.lines() {
-        let trimmed = line.trim_start();
-
-        // 代码围栏 ``` 开关：围栏行本身不渲染。
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            continue;
+    for span in spans {
+        match span {
+            release_notes::NoteSpan::Heading { tier, text } => {
+                let size = match tier {
+                    1 => style::font::SEC_H,
+                    2 => style::font::SEC_H,
+                    _ => style::font::STRONG,
+                };
+                col = col.child(
+                    div()
+                        .w_full()
+                        .pt(px(4.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(size))
+                        .text_color(fg)
+                        .child(SharedString::from(text.clone())),
+                );
+            }
+            release_notes::NoteSpan::Quote { text } => {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .border_l_2()
+                        .border_color(quote_border)
+                        .pl(px(8.))
+                        .text_size(px(style::font::PX_12_5))
+                        .text_color(muted)
+                        .child(SharedString::from(text.clone())),
+                );
+            }
+            release_notes::NoteSpan::Bullet { indent, text } => {
+                col = col.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .pl(px(8. + f32::from(*indent) * 2.))
+                        .items_start()
+                        .child(div().text_color(faint).child("•"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(style::font::PX_12_5))
+                                .text_color(fg)
+                                .child(SharedString::from(text.clone())),
+                        ),
+                );
+            }
+            release_notes::NoteSpan::Code { text } => {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .bg(code_tint.bg)
+                        .font_family(mono.clone())
+                        .text_size(px(style::font::PX_12_5))
+                        .text_color(fg)
+                        .child(SharedString::from(text.clone())),
+                );
+            }
+            release_notes::NoteSpan::Paragraph { text } => {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .text_size(px(style::font::PX_12_5))
+                        .text_color(fg)
+                        .child(SharedString::from(text.clone())),
+                );
+            }
+            release_notes::NoteSpan::Blank => {
+                col = col.child(div().h(px(4.)));
+            }
         }
-
-        // 代码块内：等宽、浅底、原样（不剥标记）。
-        if in_code {
-            col = col.child(
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .bg(code_tint.bg)
-                    .font_family(mono.clone())
-                    .text_size(px(style::font::PX_12_5))
-                    .text_color(fg)
-                    .child(SharedString::from(line.to_string())),
-            );
-            continue;
-        }
-
-        // 空行：留一道小间隔。
-        if trimmed.is_empty() {
-            col = col.child(div().h(px(4.)));
-            continue;
-        }
-
-        // 标题 `#`..`######`：去 # 加粗放大。
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let level = 1 + rest.chars().take_while(|&c| c == '#').count();
-            let text = trimmed.trim_start_matches('#').trim();
-            let size = match level {
-                1 => style::font::SEC_H,
-                2 => style::font::SEC_H,
-                _ => style::font::STRONG,
-            };
-            col = col.child(
-                div()
-                    .w_full()
-                    .pt(px(4.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(size))
-                    .text_color(fg)
-                    .child(SharedString::from(strip_inline_marks(text))),
-            );
-            continue;
-        }
-
-        // 引用 `>`：左竖线 + 弱化文字。
-        if let Some(rest) = trimmed.strip_prefix('>') {
-            let text = strip_inline_marks(rest.trim_start());
-            col = col.child(
-                div()
-                    .w_full()
-                    .border_l_2()
-                    .border_color(quote_border)
-                    .pl(px(8.))
-                    .text_size(px(style::font::PX_12_5))
-                    .text_color(muted)
-                    .child(SharedString::from(text)),
-            );
-            continue;
-        }
-
-        // 列表项 `-` / `*` / `+` / `1.`：• 前缀 + 按原缩进缩进。
-        let indent = line.len() - trimmed.len();
-        let is_ul =
-            trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ");
-        let is_ol = {
-            let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-            digits > 0 && trimmed[digits..].starts_with(". ")
-        };
-        if is_ul || is_ol {
-            let body = if is_ul {
-                &trimmed[2..]
-            } else {
-                let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-                &trimmed[digits + 2..]
-            };
-            col = col.child(
-                h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .pl(px(8. + indent as f32 * 2.))
-                    .items_start()
-                    .child(div().text_color(faint).child("•"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(style::font::PX_12_5))
-                            .text_color(fg)
-                            .child(SharedString::from(strip_inline_marks(body))),
-                    ),
-            );
-            continue;
-        }
-
-        // 普通段落。
-        col = col.child(
-            div()
-                .w_full()
-                .text_size(px(style::font::PX_12_5))
-                .text_color(fg)
-                .child(SharedString::from(strip_inline_marks(trimmed))),
-        );
     }
 
     col.into_any_element()
@@ -1891,14 +1767,19 @@ pub(crate) fn show_release_notes(
     let raw = body.unwrap_or("（无 release notes）").to_string();
 
     window.open_dialog(cx, move |dialog, _window, cx| {
-        dialog.title(title.clone()).alert().width(px(style::dims::DIALOG_W)).child(
-            v_flex()
-                .p_4()
-                .max_h(px(400.))
-                .overflow_y_scrollbar()
-                // release notes 走扁平纯文本渲染（绕开 TextView::markdown 的栈溢出递归）。
-                .child(render_release_notes_body(&raw, cx)),
-        )
+        let spans = release_notes::parse_notes(&raw);
+        dialog
+            .title(title.clone())
+            .alert()
+            .width(px(style::dims::DIALOG_W))
+            .child(
+                v_flex()
+                    .p_4()
+                    .max_h(px(400.))
+                    .overflow_y_scrollbar()
+                    // release notes 走扁平纯文本渲染（绕开 TextView::markdown 的栈溢出递归）。
+                    .child(render_release_notes_body(&spans, cx)),
+            )
     });
 }
 

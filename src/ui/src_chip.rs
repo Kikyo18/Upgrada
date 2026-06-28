@@ -63,7 +63,9 @@ pub fn src_chip(label: impl Into<SharedString>, variant: SrcChipVariant, cx: &Ap
     let label: SharedString = label.into();
 
     match variant {
-        SrcChipVariant::Display => display_chip(label, theme.border, theme.secondary, theme.muted_foreground),
+        SrcChipVariant::Display => {
+            display_chip(label, theme.border, theme.secondary, theme.muted_foreground)
+        }
         SrcChipVariant::Selector { active, soon, icon } => {
             selector_pill(label, active, soon, icon, cx)
         }
@@ -128,17 +130,15 @@ fn selector_pill(
     // `.soon`：半透明 + warning 软底「即将」角标。
     if soon {
         let warn = soft_tint(theme.warning);
-        pill = pill
-            .opacity(0.5)
-            .child(
-                div()
-                    .px(px(4.))
-                    .text_size(px(font::PX_9))
-                    .rounded(px(radius::SM))
-                    .bg(warn.bg)
-                    .text_color(warn.fg)
-                    .child("即将"),
-            );
+        pill = pill.opacity(0.5).child(
+            div()
+                .px(px(4.))
+                .text_size(px(font::PX_9))
+                .rounded(px(radius::SM))
+                .bg(warn.bg)
+                .text_color(warn.fg)
+                .child("即将"),
+        );
     }
 
     pill

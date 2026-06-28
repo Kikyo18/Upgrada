@@ -23,7 +23,7 @@
 //! - 中文走 `Microsoft YaHei UI`（Win11 中文 UI 默认体）→ `Microsoft YaHei` 兜底。
 //! 设计稿 `my.html` 的英文基准是旧 `Segoe UI`，换 Variable 后字宽有细微变化，需肉眼复看对齐。
 
-use gpui::{font, Font, FontFallbacks, SharedString};
+use gpui::{Font, FontFallbacks, SharedString, font};
 
 /// 全局 UI 主字体（含中文回退）。在根节点 `.font(ui_font())` 注入，全树继承
 /// （子级 `.font_family(mono)` 只覆盖 family、保留本 fallbacks，故中文回退不丢）。

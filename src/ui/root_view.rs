@@ -27,7 +27,7 @@ use crate::ui::btn::btn;
 use crate::ui::src_chip::{SrcChipVariant, src_chip};
 use crate::ui::style;
 use crate::ui::tool_card::ToolCard;
-use crate::ui::tool_table::{ToolRow, ToolStatus, ToolTableDelegate};
+use crate::ui::tool_table::{TableHost, ToolRow, ToolStatus, ToolTableDelegate};
 
 // TODO(future): E-002 - 编辑表单其他两种形态（⋯ 子面板 / 整页钻取）
 // 当前只实现居中模态对话框，其他形态需要更复杂的架构改动
@@ -243,6 +243,8 @@ pub struct AppView {
     /// 切页计数：作为动画元素的 id 一部分，每次切页 +1 → 动画从头重播。
     nav_anim_seq: usize,
     table: Entity<TableState<ToolTableDelegate>>,
+    /// 表格渲染宿主。它把自绘表格包装成独立 view，供 `.cached()` 隔离弹卡动画重渲染。
+    table_host: Entity<TableHost>,
     // 「编辑工具」居中模态对话框表单
     /// 编辑表单是否展开（居中模态对话框）
     show_edit_modal: bool,
@@ -340,6 +342,7 @@ impl AppView {
                 t.delegate_mut().cards.push(card);
             }
         });
+        let table_host = cx.new(|_| TableHost::new(table.clone()));
 
         // 目录库的名称列表（设置页默认目录下拉用）+ 默认目录对应的初始选中项。
         let dir_names: Vec<SharedString> = config
@@ -405,6 +408,7 @@ impl AppView {
             nav_anim_from: Page::Tools,
             nav_anim_seq: 0,
             table,
+            table_host,
             show_edit_modal: false,
             modal_anim: ModalAnim::idle(),
             edit_tool_idx: None,
@@ -2487,7 +2491,7 @@ impl AppView {
 
     fn render_tools_page(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex()
@@ -2555,9 +2559,10 @@ impl AppView {
             .child(
                 div().flex_1().min_h_0().child(
                     // 路线 B：自绘 div 表格（替代 gpui-component `Table`），经 TableState 渲染
-                    // 以保留行内动作的 `cx.listener` 接线。详见 tool_table::render_table。
-                    self.table
-                        .update(cx, |t, cx| t.delegate_mut().render_table(window, cx)),
+                    // 以保留行内动作的 `cx.listener` 接线。表格包进独立 view 后可缓存，
+                    // 弹卡滑动动画每帧重渲染 AppView 时不会再拖着整张表重建。
+                    AnyView::from(self.table_host.clone())
+                        .cached(StyleRefinement::default().size_full()),
                 ),
             )
     }

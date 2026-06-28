@@ -33,7 +33,7 @@ use gpui_component::{
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool};
-use crate::core::{github, source, version};
+use crate::core::{github, release_notes, source, version};
 use crate::ui::btn::btn;
 use crate::ui::help_hint::{ActiveHint, HelpHintHost, HelpHintPlacement, help_hint, tip_bubble};
 use crate::ui::src_chip::{SrcChipVariant, src_chip};
@@ -65,8 +65,65 @@ fn panel_level(p: CardPanel) -> u8 {
 enum ReleasesState {
     NotLoaded,
     Loading,
-    Loaded(Vec<ReleaseInfo>),
+    Loaded(Vec<ReleaseVm>),
     Err(String),
+}
+
+/// 一条 release 的渲染就绪快照。
+///
+/// 这些字段在 GitHub releases 加载完成后一次性预算；滑动动画每帧 render 时只读，
+/// 避免重复做 notes 清洗、asset 匹配、日期切片这类字符串密集工作。
+struct ReleaseVm {
+    /// 版本 tag。用 `SharedString`（Arc 内部）而非 `String`：滑动动画帧里 `ver_row`/`render_notes`
+    /// 对它做多次 clone（版本号文本 + 各 listener 闭包要 own），`SharedString::clone` 只是 Arc
+    /// 引用计数 +1（无堆分配/memcpy），而 `String::clone` 每次都重新分配 + 拷贝字节。
+    tag: SharedString,
+    prerelease: bool,
+    published_date: String,
+    asset_size: Option<String>,
+    /// 版本行 meta 文案（日期 · 体积），加载时预拼好；滑动动画帧里只读，不再每帧 format。
+    /// 同样用 `SharedString`：`ver_row` 每帧把它交给 `div().child(..)`，clone 走 Arc 计数。
+    meta: SharedString,
+    notes: Option<Vec<release_notes::NoteSpan>>,
+    raw_body: Option<String>,
+}
+
+impl ReleaseVm {
+    fn from_release(release: ReleaseInfo, pattern: Option<&str>) -> Self {
+        let published_date = release
+            .published_at
+            .as_deref()
+            .map(|s| s.split('T').next().unwrap_or(s).to_string())
+            .unwrap_or_default();
+        let asset_size = github::select_asset(
+            &release,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            pattern,
+        )
+        .map(|a| format_size(a.size));
+        let raw_body = release.body.filter(|s| !s.trim().is_empty());
+        let notes = release_notes::parse_optional_notes(raw_body.as_deref());
+
+        // meta（「日期 · 体积」）在加载时一次性拼好：日期/体积均加载后不变，故没必要在滑动动画
+        // 的每帧 render 里重复 format + clone（见 `ver_row`）。
+        let meta = match (published_date.is_empty(), &asset_size) {
+            (false, Some(sz)) => format!("{published_date} · {sz}"),
+            (true, Some(sz)) => sz.clone(),
+            (false, None) => published_date.clone(),
+            (true, None) => String::new(),
+        };
+
+        Self {
+            tag: release.tag_name.into(),
+            prerelease: release.prerelease,
+            published_date,
+            asset_size,
+            notes,
+            meta: meta.into(),
+            raw_body,
+        }
+    }
 }
 
 /// 卡固定宽度（对齐设计稿 320px）。数值真相源在 `style::dims::CARD_W`（避免平行定义漂移）。
@@ -243,9 +300,17 @@ impl ToolCard {
         }
         self.releases = ReleasesState::Loading;
         let source = self.tool.source.clone();
+        let pattern = self.tool.asset_pattern.clone();
         // 铁律：阻塞 IO 进 unblock；UI 状态变更只在 this.update 里。
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || source::list_releases(&source)).await;
+            let result = smol::unblock(move || {
+                source::list_releases(&source).map(|list| {
+                    list.into_iter()
+                        .map(|release| ReleaseVm::from_release(release, pattern.as_deref()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .await;
             let _ = this.update(cx, |card, cx| {
                 card.releases = match result {
                     Ok(list) => ReleasesState::Loaded(list),
@@ -297,7 +362,7 @@ impl ToolCard {
     }
 
     /// 已加载的 releases 中，按「含测试版」开关过滤后的最近若干条。
-    fn shown_releases<'a>(&self, all: &'a [ReleaseInfo]) -> Vec<&'a ReleaseInfo> {
+    fn shown_releases<'a>(&self, all: &'a [ReleaseVm]) -> Vec<&'a ReleaseVm> {
         all.iter()
             .filter(|r| self.beta || !r.prerelease)
             .take(MAX_ROWS)
@@ -707,21 +772,14 @@ impl ToolCard {
         let row_border = theme.table_row_border;
         let mono = theme.mono_font_family.clone();
 
-        // 预解析：最新稳定 tag + 过滤后要展示的若干条。
-        let (latest_stable, shown_tags): (Option<String>, Vec<String>) = match &self.releases {
-            ReleasesState::Loaded(all) => (
-                all.iter()
-                    .find(|r| !r.prerelease)
-                    .map(|r| r.tag_name.clone()),
-                self.shown_releases(all)
-                    .iter()
-                    .map(|r| r.tag_name.clone())
-                    .collect(),
-            ),
-            _ => (None, Vec::new()),
+        // 展示条数（仅用于副标题计数）：滑动动画帧里只数个数，不再每帧 clone 一串 tag。
+        // 最新稳定 tag 改在下方 list 的 `Loaded` 分支内**借用**算出（生命周期随 all），不再 clone。
+        let shown_count = match &self.releases {
+            ReleasesState::Loaded(all) => self.shown_releases(all).len(),
+            _ => 0,
         };
         let sub = match &self.releases {
-            ReleasesState::Loaded(_) => format!("最近 {} 个", shown_tags.len()),
+            ReleasesState::Loaded(_) => format!("最近 {shown_count} 个"),
             ReleasesState::Loading | ReleasesState::NotLoaded => "加载中…".into(),
             ReleasesState::Err(_) => "加载失败".into(),
         };
@@ -784,16 +842,15 @@ impl ToolCard {
                         .child("暂无版本")
                         .into_any_element()
                 } else {
+                    // 最新稳定 tag：在此**借用**算出（生命周期随 all），传 `&str` 给 ver_row，不 clone。
+                    let latest_stable = all
+                        .iter()
+                        .find(|r| !r.prerelease)
+                        .map(|r| r.tag.as_str());
                     // 行间无 gap——间距靠每行 py(9) + border_b 承担（对齐 my.html `.vrow`）。
                     let mut list = v_flex().id("vlist").max_h(px(SCROLL_MAX_H));
                     for (ix, r) in shown.into_iter().enumerate() {
-                        list = list.child(self.ver_row(
-                            ix,
-                            r,
-                            latest_stable.as_deref(),
-                            mono.clone(),
-                            cx,
-                        ));
+                        list = list.child(self.ver_row(ix, r, latest_stable, mono.clone(), cx));
                     }
                     list.overflow_y_scrollbar().into_any_element()
                 }
@@ -814,7 +871,7 @@ impl ToolCard {
     fn ver_row(
         &self,
         ix: usize,
-        r: &ReleaseInfo,
+        r: &ReleaseVm,
         latest_stable: Option<&str>,
         mono: SharedString,
         cx: &mut Context<Self>,
@@ -824,9 +881,9 @@ impl ToolCard {
         let row_border = theme.table_row_border;
         let success = theme.success;
 
-        let tag = r.tag_name.clone();
-        let is_current = self.tool.current_tag.as_deref() == Some(tag.as_str());
-        let is_latest_stable = !r.prerelease && latest_stable == Some(tag.as_str());
+        // tag 比较走借用，不 clone（每帧每行省一次 String 分配）；clone 仅留给需 own 的 listener。
+        let is_current = self.tool.current_tag.as_deref() == Some(r.tag.as_str());
+        let is_latest_stable = !r.prerelease && latest_stable == Some(r.tag.as_str());
 
         // 徽标（最新稳定 / BETA / 当前 / 当前·最新）。统一走 `tag_mini`（10px 语义浅底），
         // 与 my.html `.tag-mini` 一致：当前=success / 最新稳定=info / BETA=magenta。
@@ -842,25 +899,9 @@ impl ToolCard {
             None
         };
 
-        // meta：日期（取 ISO 时间的日期段）+ 平台匹配资源大小（P-007）。
-        let date = r
-            .published_at
-            .as_deref()
-            .map(|s| s.split('T').next().unwrap_or(s).to_string())
-            .unwrap_or_default();
-        let size = github::select_asset(
-            r,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            self.tool.asset_pattern.as_deref(),
-        )
-        .map(|a| format_size(a.size));
-        let meta = match (date.is_empty(), size) {
-            (false, Some(sz)) => format!("{date} · {sz}"),
-            (true, Some(sz)) => sz,
-            (false, None) => date,
-            (true, None) => String::new(),
-        };
+        // meta 在 `ReleaseVm::from_release` 加载时已拼好（日期 · 体积），这里直接读，
+        // 不在滑动动画帧里重复 format + clone。
+        let meta = r.meta.clone();
 
         // 右侧操作区。
         let actions: AnyElement = if is_current {
@@ -870,10 +911,10 @@ impl ToolCard {
                 .child("当前版本")
                 .into_any_element()
         } else {
-            let is_rollback = is_rollback(&tag, self.tool.current_tag.as_deref());
+            let is_rollback = is_rollback(r.tag.as_str(), self.tool.current_tag.as_deref());
             let verb = if is_rollback { "回退" } else { "用此版" };
-            let tag_note = tag.clone();
-            let tag_pick = tag.clone();
+            let tag_note = r.tag.clone();
+            let tag_pick = r.tag.clone();
             h_flex()
                 .gap_1()
                 .child(
@@ -882,7 +923,7 @@ impl ToolCard {
                         .xs()
                         .ghost()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.notes_tag = Some(tag_note.clone());
+                            this.notes_tag = Some(tag_note.to_string());
                             this.set_panel(CardPanel::Notes, cx);
                         })),
                 )
@@ -892,7 +933,7 @@ impl ToolCard {
                     btn(("vpick", ix)).label(verb).xs().on_click(cx.listener(
                         move |this, _ev, _window, cx| {
                             // P-007: 只回填目标版本，不立即触发更新
-                            this.target_tag = Some(tag_pick.clone());
+                            this.target_tag = Some(tag_pick.to_string());
                             this.set_panel(CardPanel::Main, cx);
                         },
                     )),
@@ -924,7 +965,7 @@ impl ToolCard {
                                     .font_family(mono)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(style::font::PX_12_5))
-                                    .child(tag),
+                                    .child(r.tag.clone()),
                             )
                             .when_some(badge, |this, b| this.child(b)),
                     )
@@ -933,7 +974,7 @@ impl ToolCard {
                             div()
                                 .text_size(px(style::font::PX_10))
                                 .text_color(crate::ui::style::faint(theme))
-                                .child(SharedString::from(meta)),
+                                .child(meta),
                         )
                     }),
             )
@@ -975,8 +1016,8 @@ impl ToolCard {
                     let selected = self
                         .notes_tag
                         .clone()
-                        .filter(|t| shown.iter().any(|r| &r.tag_name == t))
-                        .or_else(|| shown.first().map(|r| r.tag_name.clone()));
+                        .filter(|t| shown.iter().any(|r| r.tag.as_str() == t))
+                        .or_else(|| shown.first().map(|r| r.tag.to_string()));
 
                     // `.nchips`：版本药丸行（mono / 11px）。padding 10/13 + 底分隔线 + flex-wrap。
                     let mut chips = h_flex()
@@ -987,7 +1028,7 @@ impl ToolCard {
                         .border_b_1()
                         .border_color(row_border);
                     for (ix, r) in shown.iter().enumerate() {
-                        let tag = r.tag_name.clone();
+                        let tag = r.tag.clone();
                         let active = selected.as_deref() == Some(tag.as_str());
                         let tag_click = tag.clone();
                         chips = chips.child(
@@ -1009,7 +1050,7 @@ impl ToolCard {
                                     }
                                 })
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.notes_tag = Some(tag_click.clone());
+                                    this.notes_tag = Some(tag_click.to_string());
                                     cx.notify();
                                 })),
                         );
@@ -1018,14 +1059,21 @@ impl ToolCard {
                     // 正文（选中 release 的 body）。`.nbody` padding 12/15（左右 15，比其他段宽）。
                     let sel = shown
                         .iter()
-                        .find(|r| selected.as_deref() == Some(r.tag_name.as_str()));
+                        .find(|r| selected.as_deref() == Some(r.tag.as_str()));
                     let title = sel
-                        .map(|r| format!("{} {}", self.tool.name, r.tag_name))
+                        .map(|r| format!("{} {}", self.tool.name, r.tag))
                         .unwrap_or_default();
-                    let body_raw = sel
-                        .and_then(|r| r.body.clone())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "（无 release notes）".into());
+                    let notes_body = sel
+                        .and_then(|r| r.notes.as_ref())
+                        .map(|notes| render_release_notes_body(notes, cx))
+                        .unwrap_or_else(|| {
+                            div()
+                                .w_full()
+                                .text_size(px(style::font::PX_12_5))
+                                .text_color(muted)
+                                .child("（无 release notes）")
+                                .into_any_element()
+                        });
                     let body = div()
                         .id("nbody")
                         .max_h(px(SCROLL_MAX_H))
@@ -1042,7 +1090,7 @@ impl ToolCard {
                                     )
                                 })
                                 // release notes 走扁平纯文本渲染（绕开 TextView::markdown 栈溢出）。
-                                .child(render_release_notes_body(&body_raw, cx)),
+                                .child(notes_body),
                         )
                         .overflow_y_scrollbar()
                         .into_any_element();
@@ -1060,11 +1108,11 @@ impl ToolCard {
                 let selected = this
                     .notes_tag
                     .clone()
-                    .filter(|t| shown.iter().any(|r| &r.tag_name == t))
-                    .or_else(|| shown.first().map(|r| r.tag_name.clone()));
+                    .filter(|t| shown.iter().any(|r| r.tag.as_str() == t))
+                    .or_else(|| shown.first().map(|r| r.tag.to_string()));
                 selected
-                    .and_then(|tag| all.iter().find(|r| r.tag_name == tag))
-                    .map(|r| (r.tag_name.clone(), r.body.clone()))
+                    .and_then(|tag| all.iter().find(|r| r.tag.as_str() == tag))
+                    .map(|r| (r.tag.to_string(), r.raw_body.clone()))
             } else {
                 None
             };
