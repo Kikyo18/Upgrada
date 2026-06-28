@@ -81,7 +81,12 @@ pub fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let g = rgba_a.g + (rgba_b.g - rgba_a.g) * t;
     let b_val = rgba_a.b + (rgba_b.b - rgba_a.b) * t;
     let alpha = a.a + (b.a - a.a) * t;
-    Hsla::from(Rgba { r, g, b: b_val, a: alpha })
+    Hsla::from(Rgba {
+        r,
+        g,
+        b: b_val,
+        a: alpha,
+    })
 }
 
 /// 尺寸刻度 —— 对齐 `my.html` 里反复出现的「魔法像素」。
@@ -90,6 +95,8 @@ pub fn lerp_rgb(a: Hsla, b: Hsla, t: f32) -> Hsla {
 /// 与之相对：文字、随内容呼吸的内外边距应优先用 gpui 的 rem 刻度（`text_sm`/`p_2`/
 /// `gap_2`…，跟随 `theme.font_size=13px` 统一缩放）。何时用谁见 STYLE-GUIDE「间距与尺寸」。
 pub mod dims {
+    /// 图标：超小内联图标（外链 ext / 版本箭头 arrow / win-mark box 等紧凑场景）。
+    pub const ICON_2XS: f32 = 12.;
     /// 图标：内联小图标（chip / hint / 段控内），HTML `.ic.xs`。
     pub const ICON_XS: f32 = 14.;
     /// 图标：标准操作图标（菜单项 / 按钮 / 导航值），HTML `.ic.sm`。
@@ -110,6 +117,11 @@ pub mod dims {
     pub const MODAL_W: f32 = 540.;
     /// 全文日志对话框宽度（HTML `.dlg` 560px）。
     pub const DIALOG_W: f32 = 560.;
+    /// 设置页字段选择器（默认目录 / 时区下拉）统一宽度。
+    pub const SETTINGS_SELECT_W: f32 = 280.;
+    /// 描述表（关于页 `.dl`：本机信息 / 版本信息）最大宽度。语义独立，
+    /// 数值虽与 `DIALOG_W` 同为 560 但不复用——二者设计意图不同，避免误绑。
+    pub const DL_MAX_W: f32 = 560.;
 
     /// 左侧导航栏宽度（HTML `.rail` 88px）。
     pub const RAIL_W: f32 = 88.;
@@ -121,6 +133,8 @@ pub mod dims {
     pub const NAV_GAP: f32 = 8.;
     /// 左侧 Logo 圆角方块边长。
     pub const LOGO_BOX: f32 = 48.;
+    /// 左侧 Logo 方块与导航列表之间的间距。之前由父级 gap + Logo mb 两处叠加，统一到一处。
+    pub const LOGO_NAV_GAP: f32 = 16.;
 
     /// 展示 chip 内边距（HTML `.src-chip` padding 2·8）。
     pub const CHIP_PX: f32 = 8.;
@@ -146,8 +160,61 @@ pub mod radius {
     pub const LG: f32 = 12.;
     /// HTML `--r-xl`：模态对话框最外层。
     pub const XL: f32 = 14.;
-    /// 药丸/胶囊（chip、源段控 pill、状态点容器），足够大以保证半圆端。
-    pub const PILL: f32 = 9999.;
+}
+
+/// 左侧导航角标的几何规格。
+///
+/// `top/right` 是相对单个导航项右上角的偏移，`size/radius` 控制角标外形，
+/// `show_num` 决定是否显示更新数量。把这些值收成命名规格，是为了避免在渲染里看见
+/// `(2., 3., 16., 9999., true)` 这类无法自解释的裸 tuple。
+#[derive(Clone, Copy, Debug)]
+pub struct NavBadgeMetrics {
+    pub top: f32,
+    pub right: f32,
+    pub size: f32,
+    pub radius: f32,
+    pub show_num: bool,
+}
+
+/// 左侧导航更新角标规格。三种样式都是同一个角标位置的不同外观。
+pub mod nav_badge {
+    use super::{NavBadgeMetrics, radius};
+
+    /// 默认「卫星浮标」：显示数字的圆形角标。
+    pub const SAT: NavBadgeMetrics = NavBadgeMetrics {
+        top: 2.,
+        right: 3.,
+        size: 16.,
+        radius: 9999.,
+        show_num: true,
+    };
+
+    /// 方形角标：显示数字，外形更接近小方块；圆角复用小内嵌元素档，避免另起 5px 孤值。
+    pub const SQUARE: NavBadgeMetrics = NavBadgeMetrics {
+        top: 2.,
+        right: 5.,
+        size: 14.,
+        radius: radius::SM,
+        show_num: true,
+    };
+
+    /// 圆点角标：只提示有更新，不显示数字。
+    pub const DOT: NavBadgeMetrics = NavBadgeMetrics {
+        top: 5.,
+        right: 9.,
+        size: 9.,
+        radius: 9999.,
+        show_num: false,
+    };
+
+    /// 按配置名取角标规格；未知配置回退到默认卫星浮标。
+    pub fn metrics(style: &str) -> NavBadgeMetrics {
+        match style {
+            "square" => SQUARE,
+            "dot" => DOT,
+            _ => SAT,
+        }
+    }
 }
 
 /// 表格刻度 —— 路线 B 手搓 div 表格（不用 gpui-component `Table`）的固定尺寸，
@@ -164,12 +231,14 @@ pub mod table {
     pub const ROW_PY: f32 = 11.;
     /// 选中行（弹卡/右键命中）左侧强调竖条宽度（HTML `.ctx-row` `inset 2px info`）。
     pub const ACTIVE_BAR_W: f32 = 2.;
+    /// 列宽拖拽 grip 握把竖条宽度（基态/光圈/主体三层共用同一根 3px 竖条）。
+    pub const GRIP_BAR_W: f32 = 3.;
 
     /// 列宽（px）。**全为定宽**（单列调整模型，工具列也可拖）。
     /// 顺序：工具 / 来源 / 版本 / 状态 / 上次检查 / 操作。
     /// 运行时拖拽改宽时复制进 `ToolTableDelegate.col_w`（会话内可变，不持久化）；
     /// 列总宽 < 可视区时末尾 flex 充填位补白、> 可视区时横向滚动。
-    pub const COL_W: [f32; 6] = [220., 90., 130., 160., 150., 128.];
+    pub const COL_W: [f32; 6] = [220., 90., 210., 160., 150., 128.];
     /// 工具列（flex_1）的最小宽度，避免窄窗口下挤没。
     pub const COL_TOOL_MIN: f32 = 180.;
     /// 每列拖拽的最小宽度（px）。顺序：工具 / 来源 / 版本 / 状态 / 上次检查 / 操作。
@@ -225,6 +294,27 @@ pub mod font {
     pub const SEC_H: f32 = 16.;
     /// 整页标题（`.page-title`，my.html 23px / 600）。
     pub const PAGE_TITLE: f32 = 23.;
+    /// 文本输入框内文字（my.html `.einput` font-size:13px，= 设计正文基准）。
+    /// 单列档：库 `Input` 默认走 rem 字号档和固定行高，与设计不符，统一钉到此档。
+    pub const INPUT: f32 = 13.;
+}
+
+/// 文本输入框配方 —— 对齐 `my.html` 的 `.einput`。
+///
+/// gpui-component 0.5.1 的 `Input` 默认 `Size::Medium` 把**字号/行高/容器高三者各管各的**：
+/// 字号走 `text_sm` rem 档、行高写死 20px、容器高写死 `h_8`(32px)。容器高是定值、不随行高与
+/// 内距联动，所以一旦字号/行高被改大或内距占去空间，内容区（32 − py×2）就装不下行高、文字
+/// 被竖向裁切（「高度低、看不见内容」的根因——成因是「写死固定高 + 写死行高」这对组合，不是 py
+/// 本身，库默认 py 也是 8）。本配方撤掉固定高（改 `h_auto` 让高度随内容+内距撑开）、显式钉住
+/// 1.25 行高（随字号缩放）、对齐 13px 字与 8·11 内边距，由 [`crate::ui::root_view`] 的
+/// `spec_input` 统一施加。
+pub mod input_field {
+    /// 左右内边距（my.html `.einput` padding 的水平分量 11px）。
+    pub const PX: f32 = 11.;
+    /// 上下内边距（my.html `.einput` padding 的垂直分量 8px）。
+    pub const PY: f32 = 8.;
+    /// 行高倍数：相对输入框字号。当前 `font::INPUT=13px` 时，内容行高为 16.25px。
+    pub const LINE_HEIGHT: f32 = 1.25;
 }
 
 /// 动效 token 层 —— 把 `design/my.html` 的动效系统翻译成 Rust 侧可复用的常量与 helper，
@@ -465,7 +555,8 @@ pub mod motion {
                     let mut t = x;
                     for _ in 0..60 {
                         let one_t = 1.0 - t;
-                        let xt = 3.0 * one_t * one_t * t * p1x + 3.0 * one_t * t * t * p2x + t * t * t;
+                        let xt =
+                            3.0 * one_t * one_t * t * p1x + 3.0 * one_t * t * t * p2x + t * t * t;
                         if (xt - x).abs() < 1e-7 {
                             break;
                         }
@@ -535,7 +626,11 @@ pub mod motion {
             // cubic-bezier(0,0,1,1) ≈ 恒等 y(x)=x，验证算法退化正确。
             let e = cubic_bezier(0.0, 0.0, 1.0, 1.0);
             for x in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
-                assert!((e(x) - x).abs() < 1e-4, "线性曲线 x={x} 应 y≈{x}, got {}", e(x));
+                assert!(
+                    (e(x) - x).abs() < 1e-4,
+                    "线性曲线 x={x} 应 y≈{x}, got {}",
+                    e(x)
+                );
             }
         }
     }

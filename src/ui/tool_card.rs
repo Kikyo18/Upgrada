@@ -29,13 +29,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme, Icon, Sizable,
-    button::{Button, ButtonVariants},
-    h_flex,
-    scroll::ScrollableElement,
-    switch::Switch,
-    table::TableState,
-    v_flex,
+    ActiveTheme, Icon, h_flex, scroll::ScrollableElement, switch::Switch, table::TableState, v_flex,
 };
 
 use crate::core::models::{ReleaseInfo, TrackedTool};
@@ -44,7 +38,9 @@ use crate::ui::btn::btn;
 use crate::ui::help_hint::{ActiveHint, HelpHintHost, HelpHintPlacement, help_hint, tip_bubble};
 use crate::ui::src_chip::{SrcChipVariant, src_chip};
 use crate::ui::style;
-use crate::ui::tool_table::{Mode, ToolTableDelegate, render_release_notes_body, show_release_notes};
+use crate::ui::tool_table::{
+    Mode, ToolTableDelegate, render_release_notes_body, show_release_notes,
+};
 
 /// ⋯ 卡当前显示的面板（卡内多级切换；P-001 横滑 + 高度形变）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -365,7 +361,12 @@ impl ToolCard {
                                 .size(px(style::dims::ICON_XS))
                                 .text_color(muted),
                         )
-                        .child(div().text_color(info).font_weight(FontWeight::SEMIBOLD).child(t))
+                        .child(
+                            div()
+                                .text_color(info)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t),
+                        )
                     }),
             );
 
@@ -567,9 +568,10 @@ impl ToolCard {
         // 菜单项，故作**独立分区**挨在 `.pbody`（switches）与 `.pmenu`（menu）之间——自己带 `p_3`
         // 软底、不进 pmenu（否则会叠 pmenu 的 padding6 + border_t、左右上下边距与 nav_item 不齐）。
         // 仅 `is_unchecked`（无当前版本也无探测版本）时渲染。
-        let unchecked_hint = if is_unchecked {
-            let tint = crate::ui::style::soft_tint(info);
-            Some(
+        let unchecked_hint =
+            if is_unchecked {
+                let tint = crate::ui::style::soft_tint(info);
+                Some(
                 div()
                     .px(px(13.))
                     .py(px(11.))
@@ -615,16 +617,20 @@ impl ToolCard {
                     )
                     .into_any_element(),
             )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         // 对齐 my.html `panelMain` / `.panel`：无 gap——各分区 `.phead/.pseg/.pbody/.pmenu` 贴边自
         // 带 padding、区间隔靠它们各自的 padding + border（phead/pmenu 各有 border 分隔线、
         // pseg/pbody 靠自身 padding 衔接），**根容器不设 gap** 否则会叠双层间距、与设计稿不符。
         // 执行入口在行内快捷按钮（检查/更新）与右键菜单；⋯ 卡主面板只配置意图，无底部执行按钮。
         // 空态引导块（unchecked_hint）挨在 pbody 与 pmenu 之间，自带软底分区。
-        let mut root = v_flex().w(px(CARD_W)).child(header).child(seg).child(switches);
+        let mut root = v_flex()
+            .w(px(CARD_W))
+            .child(header)
+            .child(seg)
+            .child(switches);
         if let Some(hint) = unchecked_hint {
             root = root.child(hint);
         }
@@ -656,8 +662,18 @@ impl ToolCard {
             .rounded_md()
             .cursor_pointer()
             .hover(move |h| h.bg(hover_bg))
-            .child(Icon::empty().path(icon).size(px(style::dims::ICON_SM)).text_color(muted))
-            .child(div().flex_1().text_size(px(style::font::PX_12_5)).child(label))
+            .child(
+                Icon::empty()
+                    .path(icon)
+                    .size(px(style::dims::ICON_SM))
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(style::font::PX_12_5))
+                    .child(label),
+            )
             .when_some(value, |this, v| {
                 this.child(
                     div()
@@ -710,13 +726,13 @@ impl ToolCard {
             ReleasesState::Err(_) => "加载失败".into(),
         };
 
-        // `.phead`：返回键 + 标题（13px / 600）+ 副标题（11px faint）。
+        // `.phead`：返回键 + 标题（12.5px / 600）+ 副标题（11px faint）。
         // 先构造 back 再用 cx 算 head：`back_button` 返回的 `impl IntoElement` 捕获 cx 借用，
         // 与 `panel_phead` 内部取 theme 冲突，故 helper 改吃已算好的 row_border/faint、不碰 cx。
         let back = self.back_button(cx);
         let header = panel_phead(back, Some(("选择版本", Some(sub))), row_border, faint);
 
-        // `.vtools`：含测试版 + 开关。11.5px muted，开关 `margin-left:auto`（用 flex_1 推右），
+        // `.vtools`：含测试版 + 开关。11px muted，开关 `margin-left:auto`（用 flex_1 推右），
         // 底分隔线把工具行与版本列表切开。
         let vtools = h_flex()
             .items_center()
@@ -736,12 +752,12 @@ impl ToolCard {
             .child("含测试版")
             .child(div().flex_1())
             .child(
-                Switch::new("beta-toggle").checked(self.beta).on_click(cx.listener(
-                    |this, checked: &bool, _w, cx| {
+                Switch::new("beta-toggle")
+                    .checked(self.beta)
+                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
                         this.beta = *checked;
                         cx.notify();
-                    },
-                )),
+                    })),
             );
 
         // `.pscroll`：纯滚动容器，无 padding（每行 `.vrow` 自带 padding 9/13 + 底分隔线）。
@@ -873,14 +889,13 @@ impl ToolCard {
                 .child(
                     // my.html `verRow`（行 1283）：日志=.btn.ghost.xs，用此版/回退**都是裸 .btn.xs**
                     // （有边框默认变体），不是 primary。照图纸两态同款。
-                    btn(("vpick", ix))
-                        .label(verb)
-                        .xs()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    btn(("vpick", ix)).label(verb).xs().on_click(cx.listener(
+                        move |this, _ev, _window, cx| {
                             // P-007: 只回填目标版本，不立即触发更新
                             this.target_tag = Some(tag_pick.clone());
                             this.set_panel(CardPanel::Main, cx);
-                        })),
+                        },
+                    )),
                 )
                 .into_any_element()
         };
@@ -1159,13 +1174,22 @@ impl ToolCard {
 
     /// 子面板左上角的「返回主菜单」按钮。my.html `.back`：26×26 无边框、muted、hover 显形。
     fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("card-back")
-            .ghost()
-            .xsmall()
-            .icon(Icon::empty().path("icons/chevL.svg"))
-            .w(px(26.))
-            .h(px(26.))
-            .p_0()
+        let theme = cx.theme();
+        div()
+            .id("card-back")
+            .size(px(style::dims::CONTROL_SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(style::radius::SM))
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().secondary))
+            .child(
+                Icon::empty()
+                    .path("icons/chevL.svg")
+                    .size(px(style::dims::ICON_2XS)),
+            )
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.set_panel(CardPanel::Main, cx);
             }))
@@ -1177,7 +1201,10 @@ impl Render for ToolCard {
         // 进入数据面板时懒加载 releases（已加载/加载中则跳过）。
         // 动画期间旧面板若是数据面板也要懒加载，否则横移时旧面板空白。
         if matches!(self.panel, CardPanel::Versions | CardPanel::Notes)
-            || matches!(self.prev_panel, Some(CardPanel::Versions | CardPanel::Notes))
+            || matches!(
+                self.prev_panel,
+                Some(CardPanel::Versions | CardPanel::Notes)
+            )
         {
             self.ensure_releases(cx);
         }
@@ -1310,16 +1337,11 @@ impl ToolCard {
         let cur_h = self.panel_heights.get(&current).copied();
 
         // incoming：流内，横滑 enter_from→0。relative + `.left()` 只位移绘制，不扰动布局测量。
-        let cur_layer = div()
-            .relative()
-            .w(px(w))
-            .child(cur_panel)
-            .with_animation(
-                ("pop-stack-cur", seq),
-                Animation::new(style::motion::dur::POP_NAV)
-                    .with_easing(style::motion::ease_primary()),
-                move |this, delta| this.left(px(enter_from * (1.0 - delta))),
-            );
+        let cur_layer = div().relative().w(px(w)).child(cur_panel).with_animation(
+            ("pop-stack-cur", seq),
+            Animation::new(style::motion::dur::POP_NAV).with_easing(style::motion::ease_primary()),
+            move |this, delta| this.left(px(enter_from * (1.0 - delta))),
+        );
 
         // outgoing：absolute 叠在 incoming 之上，横滑 0→-enter_from（与 incoming 同向同速错开一个身位）。
         let prev_layer = div()
@@ -1407,13 +1429,13 @@ impl ToolCard {
     }
 }
 
-/// 子面板通用 `.phead`：返回键 + 标题（13px / 600）+ 可选副标题（11px faint）+ 底分隔线。
+/// 子面板通用 `.phead`：返回键 + 标题（12.5px / 600）+ 可选副标题（11px faint）+ 底分隔线。
 ///
 /// 主面板 `render_main` 的 `.phead` 因含源 chip / 版本态而结构不同，不走此 helper；
 /// Versions / Notes 子面板标题区结构一致，统一从这儿出，避免三处手搓 drift。gap 与 padding
 /// 取自 my.html `.phead{gap:9px;padding:11px 13px;border-bottom:1px solid row-border}`。
 /// `title = (文案, 可选副标题)`；副标题走第三级 faint（非 muted），本函数自取 theme，调用方无需传。
-/// 子面板通用 `.phead`：返回键 + 标题（13px / 600）+ 可选副标题（11px faint）+ 底分隔线。
+/// 子面板通用 `.phead`：返回键 + 标题（12.5px / 600）+ 可选副标题（11px faint）+ 底分隔线。
 ///
 /// 主面板 `render_main` 的 `.phead` 因含源 chip / 版本态而结构不同，不走此 helper；
 /// Versions / Notes 子面板标题区结构一致，统一从这儿出，避免三处手搓 drift。gap 与 padding
@@ -1514,7 +1536,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-/// my.html `.tag-mini`：9px / padding .5·4 / radius 7 / 600 字重 / 语义浅底（soft_tint）。
+/// my.html `.tag-mini`：9px / padding .5·4 / 胶囊圆角 / 600 字重 / 语义浅底（soft_tint）。
 /// 统一 BETA / 最新稳定 / 当前 / 当前·最新 四种徽标——避免各处用 `Tag` 变体导致尺寸不齐，
 /// 且语义浅底走 [`style::soft_tint`]，根治暗色下 magenta_light 浅底 + magenta 浅字糊成一团的坑。
 fn tag_mini(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
@@ -1523,7 +1545,7 @@ fn tag_mini(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
         .flex_shrink_0()
         .px(px(4.))
         .py(px(0.5))
-        .rounded(px(7.))
+        .rounded_full()
         .bg(tint.bg)
         .text_size(px(style::font::PX_9))
         .font_weight(FontWeight::SEMIBOLD)

@@ -143,7 +143,7 @@ where
         }))
 }
 
-/// 提示气泡本体（对齐 my.html `.qtip`——**反相**配色：fg 底 / bg 字，11.5px、行高 1.5、
+/// 提示气泡本体（对齐 my.html `.qtip`——**反相**配色：fg 底 / bg 字，11px、行高 1.5、
 /// 内边距 7/10、radius 8、阴影，固定 212 宽）。宿主置顶渲染时复用此函数（统一规范）。
 pub fn tip_bubble(text: &'static str, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
@@ -151,7 +151,7 @@ pub fn tip_bubble(text: &'static str, cx: &App) -> impl IntoElement {
         .w(px(212.))
         .px(px(10.))
         .py(px(7.))
-        .rounded(px(8.))
+        .rounded(px(style::radius::MD))
         .bg(theme.foreground)
         .text_color(theme.background)
         .shadow_md()

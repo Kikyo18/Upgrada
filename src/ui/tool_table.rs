@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme, Icon, WindowExt,
-    h_flex,
+    ActiveTheme, Icon, WindowExt, h_flex,
     progress::Progress,
     scroll::ScrollableElement,
     table::{Column, TableDelegate, TableState},
@@ -77,6 +76,8 @@ pub struct ToolTableDelegate {
     pub rows: Vec<ToolRow>,
     /// 每行对应一张有状态的 ⋯ 高级卡（与 `rows` 平行、同序；append-only 下索引稳定）。
     pub cards: Vec<Entity<ToolCard>>,
+    /// `TableState<D>` 仍要求 delegate 暴露列元数据；当前视觉表格已由 `render_table`
+    /// 自绘，这里只作为 trait shim，宽度从 `style::table::COL_W` 构造，避免旧宽度另起真相源。
     columns: Vec<Column>,
     /// 配置文件路径（入口算好后传入），后台持久化时用。
     config_path: PathBuf,
@@ -191,20 +192,29 @@ pub(crate) struct CtxMenu {
     pub y: f32,
 }
 
+const TABLE_COLUMNS: [(&str, &str); 6] = [
+    ("tool", "工具"),
+    ("source", "来源"),
+    ("version", "版本"),
+    ("status", "状态"),
+    ("checked", "上次检查"),
+    ("action", "操作"),
+];
+
+fn build_table_columns() -> Vec<Column> {
+    TABLE_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(ix, (id, label))| Column::new(*id, *label).width(px(style::table::COL_W[ix])))
+        .collect()
+}
+
 impl ToolTableDelegate {
     pub fn new(config_path: PathBuf) -> Self {
-        let columns = vec![
-            Column::new("tool", "工具").width(px(200.)),
-            Column::new("source", "来源").width(px(90.)),
-            Column::new("version", "版本").width(px(120.)), // 合并后稍宽以容纳两行
-            Column::new("status", "状态").width(px(170.)),
-            Column::new("checked", "上次检查").width(px(170.)),
-            Column::new("action", "操作").width(px(128.)), // T-002: 从 90px 改为 128px
-        ];
         Self {
             rows: Vec::new(),
             cards: Vec::new(),
-            columns,
+            columns: build_table_columns(),
             config_path,
             pending_edit_idx: None,
             active_popover_row: None,
@@ -310,11 +320,7 @@ impl ToolTableDelegate {
                     let row_w = match &r.latest {
                         Some(release) => {
                             // 当前 + gap + 箭头 + gap + 最新。
-                            cur_w
-                                + gap
-                                + arrow_w
-                                + gap
-                                + measure(&release.tag_name, mono_font)
+                            cur_w + gap + arrow_w + gap + measure(&release.tag_name, mono_font)
                         }
                         None => cur_w,
                     };
@@ -335,10 +341,7 @@ impl ToolTableDelegate {
                 (max_w + pad).max(FLOOR)
             }
             // 组件列（chip/状态/按钮）：静态下限。
-            _ => style::table::COL_MIN_W
-                .get(col)
-                .copied()
-                .unwrap_or(FLOOR),
+            _ => style::table::COL_MIN_W.get(col).copied().unwrap_or(FLOOR),
         }
     }
 
@@ -629,8 +632,7 @@ impl ToolTableDelegate {
 
         // 表头：全定宽单元 + 列右缘 grip pill + 末尾 flex 充填位（对齐 my.html：无竖分隔线）。
         let info = theme.info;
-        let headers = ["工具", "来源", "版本", "状态", "上次检查", "操作"];
-        let last_col = headers.len() - 1;
+        let last_col = TABLE_COLUMNS.len() - 1;
 
         // 先推进 grip 动画一帧（本帧渲染用推进后的 progress）。若有列仍在过渡，
         // 请求下一帧让动画继续 —— 这是从「元素挂载」解耦到「delegate 状态」的关键：
@@ -647,7 +649,7 @@ impl ToolTableDelegate {
             .border_color(border)
             .text_color(head_fg)
             .text_size(px(style::font::PX_12_5));
-        for (i, label) in headers.iter().enumerate() {
+        for (i, (_, label)) in TABLE_COLUMNS.iter().enumerate() {
             // my.html `thead th .col-resize`：列右缘「居中短握把」。基态 3×16 border 色矮圆角条；
             // hover/拖拽该列时按减速曲线平滑过渡到 60% 高 + info 蓝 + 发光环（见 grip_pill）。
             // 最后一列「操作」无握把。
@@ -759,8 +761,8 @@ impl ToolTableDelegate {
         let is_stripe = !row_ix.is_multiple_of(2);
         let even_bg = theme.table_even;
         // T-006：该行是否处于「命中」态（⋯ 弹卡开着，或被右键选中）。
-        let is_active = self.active_popover_row == Some(row_ix)
-            || self.ctx_menu.map(|m| m.row) == Some(row_ix);
+        let is_active =
+            self.active_popover_row == Some(row_ix) || self.ctx_menu.map(|m| m.row) == Some(row_ix);
 
         // 命中态左侧 2px info 竖条：对齐 my.html `.ctx-row{box-shadow:inset 2px 0 0 info}`。
         // gpui 的 `border_color` 是**四边共用一色**、`BoxShadow` 不支持 inset，所以既不能用
@@ -937,7 +939,7 @@ impl ToolTableDelegate {
             }
             3 => render_status(&row.status, cx),
             4 => {
-                // my.html `.checked`：12px muted；未检查（null）→ faint 文字「从未」（非「—」）。
+                // `.checked` 当前跟随表格行字号：14px muted；未检查（null）→ faint 文字「从未」（非「—」）。
                 // 存的是绝对 UTC 串，展示时转相对时间（2 小时前 / 昨天 / 3 天前），对齐 my.html rows.checked。
                 let checked = row.tool.last_checked.clone();
                 let (text, color) = match checked {
@@ -1067,7 +1069,10 @@ impl ToolTableDelegate {
     /// 根容器去掉 `gap`（区间靠分区自身 padding + border，非外部 gap）。卡内横滑栈的 `CARD_W` 固定宽
     /// 是卡内部几何、在外壳里正好撑满 320。
     /// 返回 None=无打开的弹卡。锚定坐标由 [`popover_anchor`] 提供，定位在 `AppView` 根层完成。
-    pub fn render_popover_card(&mut self, cx: &mut Context<TableState<Self>>) -> Option<AnyElement> {
+    pub fn render_popover_card(
+        &mut self,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<AnyElement> {
         let row_ix = self.active_popover_row?;
         let card = self.cards.get(row_ix)?.clone();
         let theme = cx.theme();
@@ -1099,7 +1104,9 @@ impl ToolTableDelegate {
     /// 调用方退回「下展」（首开那一帧无高度，下展是安全默认；测到后下一帧即修正）。
     pub fn popover_card_height(&self, cx: &App) -> Option<f32> {
         let row_ix = self.active_popover_row?;
-        self.cards.get(row_ix).and_then(|card| card.read(cx).measured_height())
+        self.cards
+            .get(row_ix)
+            .and_then(|card| card.read(cx).measured_height())
     }
 
     /// C-001：自绘右键上下文菜单（对齐 my.html `.ctxmenu`：标题头 + 三列网格项 + 危险项红 hover）。
@@ -1168,7 +1175,7 @@ impl ToolTableDelegate {
                                 .child(
                                     Icon::empty()
                                         .path("icons/arrow.svg")
-                                        .size(px(12.))
+                                        .size(px(style::dims::ICON_2XS))
                                         .text_color(muted),
                                 )
                                 .child(div().text_color(info).child(latest.clone()))
@@ -1179,17 +1186,9 @@ impl ToolTableDelegate {
             );
 
         // —— 菜单项 helper：图标 + 文案 +（可选）快捷键；danger 项红 hover ——
-        let separator = || {
-            div()
-                .h(px(1.))
-                .mx(px(7.))
-                .my(px(5.))
-                .bg(row_border)
-        };
+        let separator = || div().h(px(1.)).mx(px(7.)).my(px(5.)).bg(row_border);
 
-        let mut list = v_flex()
-            .child(head)
-            .pt(px(5.));
+        let mut list = v_flex().child(head).pt(px(5.));
 
         // 更新 / 重新安装（avail 或 ok 才有）。
         if is_avail || is_ok {
@@ -1198,7 +1197,11 @@ impl ToolTableDelegate {
             } else {
                 format!("立即更新到 {latest}")
             };
-            let icon = if is_ok { "icons/rotate.svg" } else { "icons/down.svg" };
+            let icon = if is_ok {
+                "icons/rotate.svg"
+            } else {
+                "icons/down.svg"
+            };
             // my.html(1626)：ok「重新安装」无快捷键；只有 avail「立即更新」带 Enter。
             // （Ctrl R 是「仅检查更新」的，别和这里重复。）
             let kbd = if is_ok { None } else { Some("Enter") };
@@ -1215,7 +1218,8 @@ impl ToolTableDelegate {
                 secondary_hover,
                 cx.listener(move |this, _ev, window, cx| {
                     this.delegate_mut().close_ctx_menu(cx);
-                    this.delegate_mut().trigger(row_ix, Mode::Update, None, window, cx);
+                    this.delegate_mut()
+                        .trigger(row_ix, Mode::Update, None, window, cx);
                 }),
             ));
         }
@@ -1223,7 +1227,11 @@ impl ToolTableDelegate {
         list = list.child(ctx_item(
             ("ctx-check", row_ix),
             "icons/refresh.svg",
-            if is_idle { "检查更新".into() } else { "仅检查更新".into() },
+            if is_idle {
+                "检查更新".into()
+            } else {
+                "仅检查更新".into()
+            },
             Some("Ctrl R"),
             true, // 任何时候都能检查更新
             false,
@@ -1233,7 +1241,8 @@ impl ToolTableDelegate {
             secondary_hover,
             cx.listener(move |this, _ev, window, cx| {
                 this.delegate_mut().close_ctx_menu(cx);
-                this.delegate_mut().trigger(row_ix, Mode::Check, None, window, cx);
+                this.delegate_mut()
+                    .trigger(row_ix, Mode::Check, None, window, cx);
             }),
         ));
         // 检测本地版本。
@@ -1360,7 +1369,8 @@ impl ToolTableDelegate {
                 cx.listener(move |this, _ev, _window, cx| {
                     this.delegate_mut().close_ctx_menu(cx);
                     if !latest_tag.is_empty() {
-                        this.delegate_mut().ignore_version(row_ix, latest_tag.clone(), cx);
+                        this.delegate_mut()
+                            .ignore_version(row_ix, latest_tag.clone(), cx);
                     }
                 }),
             ));
@@ -1429,7 +1439,11 @@ fn ctx_item(
     // enabled 取 false 表示该项禁用（置灰、不可点）。注意「无快捷键」用 None，不要混。
     // 普通项文字继承环境前景（不设色）；danger 用红、置灰用 muted。
     let lead_color = if is_danger { danger_tint.fg } else { muted };
-    let hover_bg = if is_danger { danger_tint.bg } else { secondary_hover };
+    let hover_bg = if is_danger {
+        danger_tint.bg
+    } else {
+        secondary_hover
+    };
 
     let base = h_flex()
         .id(id)
@@ -1446,9 +1460,12 @@ fn ctx_item(
         return base
             .text_color(muted.opacity(0.5))
             .child(
-                div()
-                    .w(px(style::ctxmenu::LEAD_W))
-                    .child(Icon::empty().path(icon).size(px(16.)).text_color(muted.opacity(0.5))),
+                div().w(px(style::ctxmenu::LEAD_W)).child(
+                    Icon::empty()
+                        .path(icon)
+                        .size(px(style::dims::ICON_SM))
+                        .text_color(muted.opacity(0.5)),
+                ),
             )
             .child(div().flex_1().child(label))
             .into_any_element();
@@ -1458,9 +1475,12 @@ fn ctx_item(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .child(
-            div()
-                .w(px(style::ctxmenu::LEAD_W))
-                .child(Icon::empty().path(icon).size(px(16.)).text_color(lead_color)),
+            div().w(px(style::ctxmenu::LEAD_W)).child(
+                Icon::empty()
+                    .path(icon)
+                    .size(px(style::dims::ICON_SM))
+                    .text_color(lead_color),
+            ),
         )
         .child(div().flex_1().child(label))
         .when_some(kbd, |el, k| {
@@ -1497,7 +1517,7 @@ fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
     // 进度≈0：纯静态基态（3×16 灰圆角条），不建光圈层，省一个子元素。
     if p < 0.001 {
         return div()
-            .w(px(3.))
+            .w(px(style::table::GRIP_BAR_W))
             .h(px(16.))
             .rounded_full()
             .bg(border)
@@ -1518,14 +1538,18 @@ fn grip_pill(progress: f32, border: Hsla, info: Hsla) -> AnyElement {
             // 光圈层：绝对定位、居中、尺寸略大、info @ (16% × p)
             div()
                 .absolute()
-                .w(px(3. + GLOW_SPREAD))
+                .w(px(style::table::GRIP_BAR_W + GLOW_SPREAD))
                 .h(px(glow_h))
                 .rounded_full()
                 .bg(info.opacity(0.16 * p)),
         )
         .child(
             // 握把主体：3px 宽，高度 16→18，颜色 灰→蓝（RGB 插值）
-            div().w(px(3.)).h(px(bar_h)).rounded_full().bg(bar_color),
+            div()
+                .w(px(style::table::GRIP_BAR_W))
+                .h(px(bar_h))
+                .rounded_full()
+                .bg(bar_color),
         )
         .into_any_element()
 }
@@ -1696,7 +1720,9 @@ fn strip_inline_marks(line: &str) -> String {
                     out.push_str(text);
                     let after = i + 1 + close + 1;
                     // 跳过紧随的 `(...)` 链接目标。
-                    if line[after..].starts_with('(') && let Some(paren) = line[after..].find(')') {
+                    if line[after..].starts_with('(')
+                        && let Some(paren) = line[after..].find(')')
+                    {
                         i = after + paren + 1;
                         continue;
                     }
@@ -1776,7 +1802,7 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
             let text = trimmed.trim_start_matches('#').trim();
             let size = match level {
                 1 => style::font::SEC_H,
-                2 => style::font::STRONG + 2.,
+                2 => style::font::SEC_H,
                 _ => style::font::STRONG,
             };
             col = col.child(
@@ -1809,9 +1835,8 @@ pub(crate) fn render_release_notes_body(raw: &str, cx: &App) -> AnyElement {
 
         // 列表项 `-` / `*` / `+` / `1.`：• 前缀 + 按原缩进缩进。
         let indent = line.len() - trimmed.len();
-        let is_ul = trimmed.starts_with("- ")
-            || trimmed.starts_with("* ")
-            || trimmed.starts_with("+ ");
+        let is_ul =
+            trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ");
         let is_ol = {
             let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
             digits > 0 && trimmed[digits..].starts_with(". ")
@@ -1866,7 +1891,7 @@ pub(crate) fn show_release_notes(
     let raw = body.unwrap_or("（无 release notes）").to_string();
 
     window.open_dialog(cx, move |dialog, _window, cx| {
-        dialog.title(title.clone()).alert().width(px(600.)).child(
+        dialog.title(title.clone()).alert().width(px(style::dims::DIALOG_W)).child(
             v_flex()
                 .p_4()
                 .max_h(px(400.))

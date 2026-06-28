@@ -363,8 +363,7 @@ impl AppView {
                 .map(|i| IndexPath::new(i + 1))
                 .or(Some(IndexPath::new(0))),
         };
-        let timezone_select =
-            cx.new(|cx| SelectState::new(timezone_items(), tz_slot, window, cx));
+        let timezone_select = cx.new(|cx| SelectState::new(timezone_items(), tz_slot, window, cx));
 
         let mirror_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("留空表示直接从 GitHub 下载");
@@ -436,7 +435,12 @@ impl AppView {
     /// `kind` 决定左侧语义小图标（底色统一 primary，对齐 my.html `.toast`）。每次推送 `toast_seq +1`
     /// 触发进场动画重播，并 `cx.spawn` 起一个 `TOAST_DWELL` 定时器：到期后若仍是同一条（seq 未被
     /// 后续推送顶替）则清空。多条快速推送时，只有最后一条的定时器会真正清空（前者 seq 已过期）。
-    pub fn push_toast(&mut self, text: impl Into<SharedString>, kind: ToastKind, cx: &mut Context<Self>) {
+    pub fn push_toast(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let my_seq = self.toast_seq;
         self.toast = Some(ToastMsg {
@@ -513,8 +517,12 @@ impl AppView {
             let field = |label: &str, input: &Entity<InputState>| {
                 v_flex()
                     .gap_1()
-                    .child(div().text_size(px(style::font::PX_12_5)).child(label.to_string()))
-                    .child(Input::new(input))
+                    .child(
+                        div()
+                            .text_size(px(style::font::PX_12_5))
+                            .child(label.to_string()),
+                    )
+                    .child(spec_input(input))
             };
 
             dialog
@@ -534,22 +542,25 @@ impl AppView {
                         // 路径：输入框 + 「浏览…」按钮（打开系统文件夹选择器）。
                         .child({
                             let path_input_for_btn = path_input.clone();
-                            v_flex().gap_1().child(div().text_size(px(style::font::PX_12_5)).child("路径")).child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().flex_1().child(Input::new(&path_input)))
-                                    .child(
-                                        // my.html `.ebtn-side`：font12 + 文件夹图标（独立类，
-                                        // 字号对齐 .sm 档；与输入框等高靠并排 items_center 近似）。
-                                        btn("browse-dir")
-                                            .sm()
-                                            .icon("icons/folder.svg")
-                                            .label("浏览…")
-                                            .on_click(move |_ev, window, cx| {
-                                                pick_dir_into(&path_input_for_btn, window, cx);
-                                            }),
-                                    ),
-                            )
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_size(px(style::font::PX_12_5)).child("路径"))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().flex_1().child(spec_input(&path_input)))
+                                        .child(
+                                            // my.html `.ebtn-side`：font12 + 文件夹图标（独立类，
+                                            // 字号对齐 .sm 档；与输入框等高靠并排 items_center 近似）。
+                                            btn("browse-dir")
+                                                .sm()
+                                                .icon("icons/folder.svg")
+                                                .label("浏览…")
+                                                .on_click(move |_ev, window, cx| {
+                                                    pick_dir_into(&path_input_for_btn, window, cx);
+                                                }),
+                                        ),
+                                )
                         })
                         .child(field("描述（可选）", &desc_input)),
                 )
@@ -636,7 +647,8 @@ impl AppView {
         self.nav_anim_seq = self.nav_anim_seq.wrapping_add(1);
         // 离开工具页时清空 grip 动画 + hover 态，避免切回来时握把冻结残留高亮。
         if self.current_page == Page::Tools {
-            self.table.update(cx, |t, _cx| t.delegate_mut().reset_grip());
+            self.table
+                .update(cx, |t, _cx| t.delegate_mut().reset_grip());
         }
         self.current_page = page;
         cx.notify();
@@ -720,13 +732,14 @@ impl AppView {
         let primary = theme.primary;
         let primary_fg = theme.primary_foreground;
         let bg = theme.background;
-        let cur = self.config.badge_style.as_deref().unwrap_or("sat").to_string();
+        let cur = self
+            .config
+            .badge_style
+            .as_deref()
+            .unwrap_or("sat")
+            .to_string();
 
-        let opts = [
-            ("sat", "卫星浮标"),
-            ("square", "方形角标"),
-            ("dot", "圆点"),
-        ];
+        let opts = [("sat", "卫星浮标"), ("square", "方形角标"), ("dot", "圆点")];
         let mut row = h_flex().gap(px(5.)).flex_wrap();
         for (key, label) in opts {
             let active = cur == key;
@@ -737,7 +750,7 @@ impl AppView {
                     .gap(px(6.))
                     .px(px(12.))
                     .py(px(6.))
-                    .rounded(px(style::radius::PILL))
+                    .rounded_full()
                     .border_1()
                     .text_size(px(style::font::PX_12_5))
                     .cursor_pointer()
@@ -755,9 +768,7 @@ impl AppView {
                         }
                     })
                     .child(label)
-                    .on_click(
-                        cx.listener(move |this, _ev, _w, cx| this.set_badge_style(key, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _ev, _w, cx| this.set_badge_style(key, cx))),
             );
         }
         row
@@ -780,7 +791,11 @@ impl AppView {
     /// opacity/top/scrim 作为普通样式直接应用——不再用 `with_animation`，元素树结构全程稳定，
     /// 故子树里 `overflow_y_scrollbar` 的滚动状态不会因 id 变动而丢失（治「关闭闪回顶部」）。
     /// 仍在过渡中则请求下一帧；progress 落到 0（关闭到底）则真正卸载。
-    fn render_edit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_edit_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_new = self.edit_tool_idx.is_none();
         let title = if is_new {
             "添加工具"
@@ -889,31 +904,35 @@ impl AppView {
                                     )
                                     // E-004: 添加来源 chip
                                     .when(!is_new, |this| {
-                                        this.child(src_chip(
-                                            "GitHub",
-                                            SrcChipVariant::Display,
-                                            cx,
-                                        ))
+                                        this.child(src_chip("GitHub", SrcChipVariant::Display, cx))
                                     }),
                             )
                             .child(
-                                Button::new("close-edit")
-                                    .ghost()
-                                    .icon(Icon::empty().path("icons/x.svg"))
+                                div()
+                                    .id("close-edit")
+                                    .size(px(style::dims::CONTROL_MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(style::radius::MD))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/x.svg")
+                                            .size(px(style::dims::ICON_SM)),
+                                    )
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.request_close_edit_modal(cx);
                                     })),
                             ),
                     )
-                    // 滚动体：表单内容。`min_h_0` 让它能缩到 max_h 之内并出现滚动条。
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .overflow_x_hidden()
-                            .child(self.render_edit_form(cx, Some(pill_fade))),
-                    )
+                    // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」，
+                    // 表单内容只管自己的布局（用 `w_full`）。
+                    .child(scroll_form(
+                        style::dims::MODAL_W,
+                        self.render_edit_form(cx, Some(pill_fade)),
+                    ))
                     // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
                     .child(
                         h_flex()
@@ -923,13 +942,11 @@ impl AppView {
                             .p_4()
                             .border_t_1()
                             .border_color(border)
-                            .child(
-                                btn("cancel-edit").label("取消").on_click(cx.listener(
-                                    |this, _ev, _window, cx| {
-                                        this.request_close_edit_modal(cx);
-                                    },
-                                )),
-                            )
+                            .child(btn("cancel-edit").label("取消").on_click(cx.listener(
+                                |this, _ev, _window, cx| {
+                                    this.request_close_edit_modal(cx);
+                                },
+                            )))
                             .child(
                                 btn("save-edit")
                                     .primary()
@@ -954,15 +971,13 @@ impl AppView {
     ///
     /// `pill_fade`：透传给 `render_source_segment` 的 GitHub pill 退场融色进度（0=原色，1=已融进
     /// 白卡）。来自 `render_edit_modal` 按 progress 算出的 `pill_fade`（仅关闭时 >0）。
-    fn render_edit_form(
-        &self,
-        cx: &mut Context<Self>,
-        pill_fade: Option<f32>,
-    ) -> impl IntoElement {
+    fn render_edit_form(&self, cx: &mut Context<Self>, pill_fade: Option<f32>) -> impl IntoElement {
         let tool = self
             .edit_tool_idx
             .and_then(|idx| self.config.tools.get(idx));
 
+        // 宽度回归 `w_full`：本表单恒被 `scroll_form` 包裹，确定宽度基准由那层统一提供
+        // （见 `scroll_form` 文档）。这里不再钉死像素宽，表单本身与具体宽度解耦、可复用。
         v_flex()
             .w_full()
             .gap_4()
@@ -1010,13 +1025,23 @@ impl AppView {
                     .child(div().text_size(px(style::font::PX_12_5)).child(label))
                     .when(required, |this| {
                         // V-002: 必填星号用主题 danger token，不再硬编码红色。
-                        this.child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*"))
+                        this.child(
+                            div()
+                                .text_size(px(style::font::PX_12_5))
+                                .text_color(danger)
+                                .child("*"),
+                        )
                     }),
             )
             .when_some(hint, |this, h| {
-                this.child(div().text_size(px(style::font::PX_11)).text_color(muted).child(h))
+                this.child(
+                    div()
+                        .text_size(px(style::font::PX_11))
+                        .text_color(muted)
+                        .child(h),
+                )
             })
-            .child(Input::new(input))
+            .child(spec_input(input))
     }
 
     /// 渲染带浏览按钮的表单字段。
@@ -1040,19 +1065,29 @@ impl AppView {
                     .gap_0p5()
                     .child(div().text_size(px(style::font::PX_12_5)).child(label))
                     .when(required, |this| {
-                        this.child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*"))
+                        this.child(
+                            div()
+                                .text_size(px(style::font::PX_12_5))
+                                .text_color(danger)
+                                .child("*"),
+                        )
                     }),
             )
             // E-004: 安装目录提示文案。
             .when_some(hint, |this, h| {
-                this.child(div().text_size(px(style::font::PX_11)).text_color(muted).child(h))
+                this.child(
+                    div()
+                        .text_size(px(style::font::PX_11))
+                        .text_color(muted)
+                        .child(h),
+                )
             })
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(Input::new(input)))
+                    .child(div().flex_1().min_w_0().child(spec_input(input)))
                     .child(
                         // E-004: 浏览按钮带文件夹图标。my.html `.ebtn-side`：font12 → 用 .sm()。
                         btn("browse-edit-dir")
@@ -1087,7 +1122,12 @@ impl AppView {
                     .gap_0p5()
                     .child(div().text_size(px(style::font::PX_12_5)).child("目标程序"))
                     // V-002: 必填星号用 danger token。
-                    .child(div().text_size(px(style::font::PX_12_5)).text_color(danger).child("*")),
+                    .child(
+                        div()
+                            .text_size(px(style::font::PX_12_5))
+                            .text_color(danger)
+                            .child("*"),
+                    ),
             )
             // E-005: 目标程序用途提示。
             .child(
@@ -1116,10 +1156,15 @@ impl AppView {
                                         .size(px(style::dims::ICON_XS))
                                         .text_color(tint.fg),
                                 )
-                                .child(div().text_size(px(style::font::PX_11)).text_color(tint.fg).child(format!(
-                                    "目录里有 {} 个可执行文件，请选择一个",
-                                    exes.len()
-                                ))),
+                                .child(
+                                    div()
+                                        .text_size(px(style::font::PX_11))
+                                        .text_color(tint.fg)
+                                        .child(format!(
+                                            "目录里有 {} 个可执行文件，请选择一个",
+                                            exes.len()
+                                        )),
+                                ),
                         ),
                 )
             })
@@ -1162,7 +1207,11 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Icon::empty().path("icons/file.svg").size(px(style::dims::ICON_SM)))
+                            .child(
+                                Icon::empty()
+                                    .path("icons/file.svg")
+                                    .size(px(style::dims::ICON_SM)),
+                            )
                             .child(
                                 v_flex()
                                     .gap_0p5()
@@ -1174,13 +1223,14 @@ impl AppView {
                                             .child(exe.name.clone()),
                                     )
                                     .child(
-                                        div().text_size(px(style::font::PX_11)).text_color(theme.muted_foreground).child(
-                                            format!(
+                                        div()
+                                            .text_size(px(style::font::PX_11))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
                                                 "{} · {}",
                                                 exe.size.as_deref().unwrap_or("—"),
                                                 exe.sub_path
-                                            ),
-                                        ),
+                                            )),
                                     ),
                             ),
                     )
@@ -1236,7 +1286,11 @@ impl AppView {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(Icon::empty().path("icons/file.svg").size(px(style::dims::ICON_SM)))
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/file.svg")
+                                            .size(px(style::dims::ICON_SM)),
+                                    )
                                     .when_some(selected, |this, exe| {
                                         this.child(
                                             v_flex()
@@ -1320,14 +1374,17 @@ impl AppView {
                                             .w_full()
                                             .gap_2()
                                             .items_center()
-                                            .child(div().w(px(style::dims::ICON_SM)).when(is_selected, |this| {
-                                                this.child(
-                                                    Icon::empty()
-                                                        .path("icons/check.svg")
-                                                        .size(px(style::dims::ICON_XS))
-                                                        .text_color(theme.primary),
-                                                )
-                                            }))
+                                            .child(div().w(px(style::dims::ICON_SM)).when(
+                                                is_selected,
+                                                |this| {
+                                                    this.child(
+                                                        Icon::empty()
+                                                            .path("icons/check.svg")
+                                                            .size(px(style::dims::ICON_XS))
+                                                            .text_color(theme.primary),
+                                                    )
+                                                },
+                                            ))
                                             .child(
                                                 v_flex()
                                                     .flex_1()
@@ -1525,7 +1582,11 @@ impl AppView {
         // 目前仅 GitHub 接通（激活），其余标「即将」占位、非交互。
         let github = src_chip(
             "GitHub",
-            SrcChipVariant::Selector { active: true, soon: false, icon: Some("icons/box.svg") },
+            SrcChipVariant::Selector {
+                active: true,
+                soon: false,
+                icon: Some("icons/box.svg"),
+            },
             cx,
         );
 
@@ -1558,7 +1619,10 @@ impl AppView {
                     .child(div().text_size(px(style::font::PX_12_5)).child("更新源"))
                     .child(
                         // V-002: 必填星号用 danger token。
-                        div().text_size(px(style::font::PX_12_5)).text_color(theme.danger).child("*"),
+                        div()
+                            .text_size(px(style::font::PX_12_5))
+                            .text_color(theme.danger)
+                            .child("*"),
                     ),
             )
             .child(
@@ -1569,22 +1633,38 @@ impl AppView {
                     .child(github)
                     .child(src_chip(
                         "GitLab",
-                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/box.svg") },
+                        SrcChipVariant::Selector {
+                            active: false,
+                            soon: true,
+                            icon: Some("icons/box.svg"),
+                        },
                         cx,
                     ))
                     .child(src_chip(
                         "Gitee",
-                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/box.svg") },
+                        SrcChipVariant::Selector {
+                            active: false,
+                            soon: true,
+                            icon: Some("icons/box.svg"),
+                        },
                         cx,
                     ))
                     .child(src_chip(
                         "网站",
-                        SrcChipVariant::Selector { active: false, soon: true, icon: Some("icons/link.svg") },
+                        SrcChipVariant::Selector {
+                            active: false,
+                            soon: true,
+                            icon: Some("icons/link.svg"),
+                        },
                         cx,
                     ))
                     .child(src_chip(
                         "手动",
-                        SrcChipVariant::Selector { active: false, soon: true, icon: None },
+                        SrcChipVariant::Selector {
+                            active: false,
+                            soon: true,
+                            icon: None,
+                        },
                         cx,
                     )),
             )
@@ -1624,10 +1704,14 @@ impl AppView {
         v_flex()
             .gap_1()
             .child(div().text_size(px(style::font::PX_12_5)).child("仓库 URL"))
-            .child(Input::new(&self.edit_repo_input))
+            .child(spec_input(&self.edit_repo_input))
             .when_some(parse_result, |this, (kind, owner, repo, repo_url)| {
                 let is_valid = !owner.is_empty();
-                let tint = style::soft_tint(if is_valid { theme.success } else { theme.danger });
+                let tint = style::soft_tint(if is_valid {
+                    theme.success
+                } else {
+                    theme.danger
+                });
                 this.child(
                     div()
                         .mt_1()
@@ -1666,7 +1750,9 @@ impl AppView {
                                             .cursor_pointer()
                                             .child("打开仓库")
                                             .child(
-                                                Icon::empty().path("icons/ext.svg").size(px(12.)),
+                                                Icon::empty()
+                                                    .path("icons/ext.svg")
+                                                    .size(px(style::dims::ICON_2XS)),
                                             )
                                             .on_click(move |_ev, _window, cx| {
                                                 cx.open_url(&repo_url);
@@ -1760,19 +1846,27 @@ impl AppView {
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(div().text_size(px(style::font::PX_12_5)).child("匹配规则"))
+                                        .child(
+                                            div()
+                                                .text_size(px(style::font::PX_12_5))
+                                                .child("匹配规则"),
+                                        )
                                         .child(
                                             div()
                                                 .text_size(px(style::font::PX_11))
                                                 .text_color(muted)
                                                 .child("留空自动按平台匹配，或填写子串/正则覆盖"),
                                         )
-                                        .child(Input::new(&self.edit_pattern_input)),
+                                        .child(spec_input(&self.edit_pattern_input)),
                                 )
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(div().text_size(px(style::font::PX_12_5)).child("当前平台"))
+                                        .child(
+                                            div()
+                                                .text_size(px(style::font::PX_12_5))
+                                                .child("当前平台"),
+                                        )
                                         .child(
                                             div()
                                                 .p_2()
@@ -1890,11 +1984,7 @@ impl AppView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |app, cx| {
-                        app.push_toast(
-                            format!("本地版本探测失败：{e:#}"),
-                            ToastKind::Error,
-                            cx,
-                        )
+                        app.push_toast(format!("本地版本探测失败：{e:#}"), ToastKind::Error, cx)
                     });
                 }
             }
@@ -2159,7 +2249,7 @@ impl AppView {
                 .text_color(muted)
                 .window_control_area(area)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .child(Icon::empty().path(icon).size(px(15.)))
+                .child(Icon::empty().path(icon).size(px(style::dims::ICON_SM)))
                 .on_click(cx.listener(move |_this, _ev, window, _cx| {
                     // 非 Windows 兜底；Windows 上原生命中区已处理（这里再调一次也无害）。
                     match area {
@@ -2202,7 +2292,11 @@ impl AppView {
                             .border_1()
                             .border_color(mark_border)
                             .text_color(muted)
-                            .child(Icon::empty().path("icons/box.svg").size(px(12.))),
+                            .child(
+                                Icon::empty()
+                                    .path("icons/box.svg")
+                                    .size(px(style::dims::ICON_2XS)),
+                            ),
                     )
                     .child(
                         div()
@@ -2275,7 +2369,7 @@ impl AppView {
             .w(px(style::dims::RAIL_W))
             .flex_shrink_0()
             .items_center()
-            .gap_2()
+            .gap(px(style::dims::LOGO_NAV_GAP))
             .py_4()
             .bg(sidebar_bg)
             .border_r_1()
@@ -2284,7 +2378,6 @@ impl AppView {
             .child(
                 div()
                     .size(px(style::dims::LOGO_BOX))
-                    .mb_2()
                     .rounded(px(style::radius::XL))
                     .bg(logo_bg)
                     .text_color(logo_fg)
@@ -2343,26 +2436,27 @@ impl AppView {
             .text_color(fg)
             .when(!active, |this| this.hover(|h| h.bg(accent.opacity(0.25))))
             // 图标。
-            .child(Icon::empty().path(icon_path).size(px(style::dims::ICON_NAV)).text_color(fg))
+            .child(
+                Icon::empty()
+                    .path(icon_path)
+                    .size(px(style::dims::ICON_NAV))
+                    .text_color(fg),
+            )
             .child(div().text_size(px(style::font::PX_12_5)).child(label))
             // 角标（外形随 `config.badge_style` 切换：sat 卫星浮标 / square 方形 / dot 圆点，
             // 对齐 my.html `html[data-badge=...] .badge`）。navitem 已 relative()，角标 absolute
             // 直接挂这里相对整格定位。白字浮在 info 蓝上、不随主题翻转，用 `gpui::white()`。
             // dot 不显数字；sat/square 显数字。border 用 sidebar 底色模拟「切口」。
             .when(badge_count > 0, |this| {
-                let style = self.config.badge_style.as_deref().unwrap_or("sat");
-                let (top, right, size, radius, show_num) = match style {
-                    "square" => (2., 5., 14., px(5.), true),
-                    "dot" => (5., 9., 9., px(9999.), false),
-                    _ => (2., 3., 16., px(9999.), true), // sat（默认）
-                };
+                let badge_style = self.config.badge_style.as_deref().unwrap_or("sat");
+                let metrics = style::nav_badge::metrics(badge_style);
                 this.child(
                     div()
                         .absolute()
-                        .top(px(top))
-                        .right(px(right))
-                        .size(px(size))
-                        .rounded(radius)
+                        .top(px(metrics.top))
+                        .right(px(metrics.right))
+                        .size(px(metrics.size))
+                        .rounded(px(metrics.radius))
                         .bg(theme.info)
                         .border_2()
                         .border_color(theme.sidebar)
@@ -2372,7 +2466,7 @@ impl AppView {
                         .text_size(px(style::font::PX_10))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(gpui::white())
-                        .when(show_num, |b| {
+                        .when(metrics.show_num, |b| {
                             // 数字居中：仅靠 flex 的 items_center/justify_center 让 line_height(1.) 收紧
                             // 的文本盒在角标里几何居中即可，不再做手写垂直补偿。
                             //
@@ -2458,13 +2552,14 @@ impl AppView {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(
-                // 路线 B：自绘 div 表格（替代 gpui-component `Table`），经 TableState 渲染
-                // 以保留行内动作的 `cx.listener` 接线。详见 tool_table::render_table。
-                self.table.update(cx, |t, cx| {
-                    t.delegate_mut().render_table(window, cx)
-                }),
-            ))
+            .child(
+                div().flex_1().min_h_0().child(
+                    // 路线 B：自绘 div 表格（替代 gpui-component `Table`），经 TableState 渲染
+                    // 以保留行内动作的 `cx.listener` 接线。详见 tool_table::render_table。
+                    self.table
+                        .update(cx, |t, cx| t.delegate_mut().render_table(window, cx)),
+                ),
+            )
     }
 
     fn render_settings_page(
@@ -2482,7 +2577,7 @@ impl AppView {
                 "应用级偏好；与「库」「工具页右上角主题键」分工。",
                 muted,
             ))
-            // 下载镜像 section（sec-h 16/600 + sec-d 12 muted + 输入框）。
+            // 下载镜像 section（sec-h 16/600 + sec-d 12.5 muted + 输入框）。
             .child(
                 page_section()
                     .child(sec_h("下载镜像"))
@@ -2490,7 +2585,7 @@ impl AppView {
                         "填写镜像前缀（如 https://ghproxy.com/），留空直接从 GitHub 下载。",
                         muted,
                     ))
-                    .child(div().w(px(380.)).child(Input::new(&self.mirror_input))),
+                    .child(div().w(px(380.)).child(spec_input(&self.mirror_input))),
             )
             // 默认安装目录 section（280px 选择器；无目录时 faint 空态）。
             .child(
@@ -2508,7 +2603,7 @@ impl AppView {
                             .into_any_element()
                     } else {
                         div()
-                            .w(px(280.))
+                            .w(px(style::dims::SETTINGS_SELECT_W))
                             .child(
                                 Select::new(&self.default_dir_select).placeholder("选择默认目录"),
                             )
@@ -2525,7 +2620,7 @@ impl AppView {
                     ))
                     .child(
                         div()
-                            .w(px(280.))
+                            .w(px(style::dims::SETTINGS_SELECT_W))
                             .child(Select::new(&self.timezone_select).placeholder("选择时区")),
                     ),
             )
@@ -2553,7 +2648,7 @@ impl AppView {
                     ),
                 ),
             )
-            // 底部 page-note（faint 11.5）：auto_check 是已定义未实现的占位，主题切换另在工具页。
+            // 底部 page-note（faint 11）：auto_check 是已定义未实现的占位，主题切换另在工具页。
             .child(page_note(
                 "注：自动检查功能暂未实现；主题切换在工具页右上角。",
                 faint,
@@ -2620,45 +2715,50 @@ impl AppView {
                             .child(SharedString::from(desc)),
                     );
                 }
-                let row = h_flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .py(px(12.))
-                    .px(px(15.))
-                    .when(ix > 0, |r| r.border_t_1().border_color(row_border))
-                    .hover(move |s| s.bg(hover_bg))
-                    // `.dname`：140px 固定 + dico 文件夹图标块（26×26 r-sm secondary 底 + 1px row-border）+ 名称 13/600。
-                    .child(
-                        h_flex()
-                            .w(px(140.))
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_size(px(style::font::STRONG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                div()
-                                    .size(px(26.))
-                                    .flex_shrink_0()
-                                    .rounded(px(style::radius::SM))
-                                    .bg(ico_bg)
-                                    .border_1()
-                                    .border_color(row_border)
-                                    .text_color(muted)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::empty().path("icons/folder.svg").size(px(style::dims::ICON_SM))),
-                            )
-                            .child(name),
-                    )
-                    .child(dbody)
-                    // `.dacts`：删除按钮（ghost sm）。
-                    .child(btn(("del-dir", ix)).ghost().sm().label("删除").on_click(
-                        cx.listener(move |this, _ev, window, cx| {
-                            this.remove_library_dir(ix, window, cx)
-                        }),
-                    ));
+                let row =
+                    h_flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .py(px(12.))
+                        .px(px(15.))
+                        .when(ix > 0, |r| r.border_t_1().border_color(row_border))
+                        .hover(move |s| s.bg(hover_bg))
+                        // `.dname`：140px 固定 + dico 文件夹图标块（26×26 r-sm secondary 底 + 1px row-border）+ 名称 13/600。
+                        .child(
+                            h_flex()
+                                .w(px(140.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_size(px(style::font::STRONG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(
+                                    div()
+                                        .size(px(26.))
+                                        .flex_shrink_0()
+                                        .rounded(px(style::radius::SM))
+                                        .bg(ico_bg)
+                                        .border_1()
+                                        .border_color(row_border)
+                                        .text_color(muted)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::empty()
+                                                .path("icons/folder.svg")
+                                                .size(px(style::dims::ICON_SM)),
+                                        ),
+                                )
+                                .child(name),
+                        )
+                        .child(dbody)
+                        // `.dacts`：删除按钮（ghost sm）。
+                        .child(btn(("del-dir", ix)).ghost().sm().label("删除").on_click(
+                            cx.listener(move |this, _ev, window, cx| {
+                                this.remove_library_dir(ix, window, cx)
+                            }),
+                        ));
                 list = list.child(row);
             }
             list.into_any_element()
@@ -2694,7 +2794,7 @@ impl AppView {
                     ),
             )
             .child(body)
-            // `.page-note`：faint 11.5，说明删除目录不影响已添加工具。
+            // `.page-note`：faint 11，说明删除目录不影响已添加工具。
             .child(page_note(
                 "删除目录不影响已添加的工具（工具各自记录自己的安装目录）；这里只是给新工具 / 默认目录提供命名选项。",
                 faint,
@@ -2728,7 +2828,7 @@ impl AppView {
                 .map(|l| format!("v{l}"))
                 .unwrap_or_else(|| "—".into());
             // my.html `.dl{max-width:560px}`：描述表锁 560 宽，不随页面拉满。
-            div().max_w(px(560.)).child(
+            div().max_w(px(style::dims::DL_MAX_W)).child(
                 DescriptionList::new()
                     .columns(1)
                     .label_width(px(96.))
@@ -2776,9 +2876,11 @@ impl AppView {
                             btn("redetect-platform")
                                 .icon("icons/rotate.svg")
                                 .label("重新探测")
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.redetect_platform(cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _ev, _window, cx| {
+                                        this.redetect_platform(cx)
+                                    }),
+                                ),
                         ),
                     ),
             )
@@ -2786,7 +2888,7 @@ impl AppView {
             .child(
                 page_section().child(sec_h("版本信息")).child(
                     // `.dl{max-width:560px}`：描述表上限 560px，别铺满整页。
-                    div().max_w(px(560.)).child(
+                    div().max_w(px(style::dims::DL_MAX_W)).child(
                         DescriptionList::new()
                             .columns(1)
                             .label_width(px(96.))
@@ -2890,7 +2992,7 @@ fn sec_h(text: &'static str) -> Div {
         .child(text)
 }
 
-/// `.sec-d`：12px muted，行高 1.5，下边距 10。
+/// `.sec-d`：12.5px muted，行高 1.5，下边距 10。
 fn sec_d(text: &'static str, muted: gpui::Hsla) -> Div {
     div()
         .mb(px(10.))
@@ -2900,7 +3002,7 @@ fn sec_d(text: &'static str, muted: gpui::Hsla) -> Div {
         .child(text)
 }
 
-/// `.page-note`：11.5px faint，行高 1.5，上边距 18（页尾说明 / 占位提示）。
+/// `.page-note`：11px faint，行高 1.5，上边距 18（页尾说明 / 占位提示）。
 fn page_note(text: &'static str, faint: gpui::Hsla) -> Div {
     div()
         .mt(px(18.))
@@ -2960,7 +3062,11 @@ fn chev_rotating(key: &'static str, seq: usize, expanded: bool, color: Hsla) -> 
             (key, seq),
             Animation::new(style::motion::dur::CHEVRON).with_easing(style::motion::ease_primary()),
             move |this, delta| {
-                let angle = if expanded { delta * PI } else { (1. - delta) * PI };
+                let angle = if expanded {
+                    delta * PI
+                } else {
+                    (1. - delta) * PI
+                };
                 this.child(icon(angle))
             },
         )
@@ -2981,7 +3087,7 @@ fn render_toast(toast: &ToastMsg, cx: &App) -> AnyElement {
         .gap_2()
         .px(px(16.))
         .py(px(9.))
-        .rounded(px(20.))
+        .rounded_full()
         .bg(theme.primary)
         .text_color(theme.primary_foreground)
         .text_size(px(style::font::PX_12_5))
@@ -3019,6 +3125,55 @@ fn render_toast(toast: &ToastMsg, cx: &App) -> AnyElement {
             },
         ))
         .into_any_element()
+}
+
+/// 可滚动表单壳 —— 把「纵向滚动区 + 给内容一个确定宽度基准」收成一个可复用单元。
+///
+/// **为什么要它**：`overflow_y_scrollbar`(`Scrollable`) 这层的宽度由父级 flex stretch 推导，
+/// 而 taffy 把「stretch 推导出的宽」视作对子级**不确定**的尺寸基准 → 滚动区内任何百分比宽
+/// （`w_full`=100%）都解析不出像素、退化成内容宽（输入框塌成窄方块的根因，详见 `spec_input`）。
+/// 在滚动区内套一层**确定像素宽**的 wrapper 即打断该退化：内容回归 `w_full` 就能正确解析。
+///
+/// 职责切分：滚动行为 + 确定宽度基准归本壳；内容只管自己的布局（用 `w_full` 即可）。任何
+/// 「定宽弹层里放可滚动长表单」都应走此壳，别再在内容根上手钉像素宽（那把容器的职责漏进内容、
+/// 且每处都得记得钉，易漏）。`content_width` 取该弹层的确定宽（如编辑模态的 `MODAL_W`）。
+fn scroll_form(content_width: f32, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .overflow_x_hidden()
+        // 内层确定像素宽 = 打断 stretch 退化的那个「可解基准」；内容在其内用 `w_full` 即满宽。
+        .child(div().w(px(content_width)).child(content))
+}
+
+/// 构造一个对齐 `.einput` 规范的文本输入框（设计真相源见 `style::input_field`）。
+///
+/// gpui-component 0.5.1 的 `Input` 默认 `Size::Medium`：字号走 `text_sm` rem 档 + 写死
+/// 20px 行高 + 写死 `h_8`(32px) 固定高。高度矮的根因是这对**写死值的组合**：固定高
+/// 32px 减去库默认 py 8px×2 后，内容区只剩 16px < 20px 行高 → 文字被竖向裁切
+/// （「高度低、看不见内容」的根因；注意 py=8 是库默认值，非我们引入，故病灶在固定高+行高而非内距）。
+/// 这里在 `Styled` 链上覆盖库默认：
+/// - `h_auto()` 撤掉固定高，让高度随「行高 + 上下内距」自然撑开（对齐设计无固定高）；
+/// - `py/px` 对齐 8·11 内边距；`text_size(13)` 对齐设计字号；
+/// - `line_height(1.25)` 让行高随输入框字号缩放，当前内容高约 13×1.25+8×2=32.25px。
+///
+/// 库 `Input::render` 先套默认再 `.refine_style(&self.style)`，故这些链式 `Styled`
+/// 方法稳定覆盖库默认（不能改 `Size::Size` 走 `with_size`——那会落到更矮的 `h_6`/24px）。
+///
+/// **宽度刻意不在此处理，且别在这儿加 `w_full`**：库 `Input` 根 div 已是 `size_full`
+/// （`w_full`=100%），再叠一个 100% 是写同值的 no-op、解决不了问题。真正决定输入框宽度的
+/// 是**祖先链有没有确定宽度基准**：百分比宽要能算出像素，父链须一路可解；一旦中途只有
+/// 「flex stretch 推导出的宽」（taffy 视作对子级**不确定**的基准），整条 `w_full` 链就解析
+/// 不出像素、退化成内容宽 → 输入框塌成窄方块。本项目里这条基准由 `scroll_form` 滚动壳在内层
+/// 钉的确定像素宽提供，**宽度归那一处统一负责**，此 helper 只管高度/内距/字号。
+fn spec_input(input: &Entity<InputState>) -> Input {
+    Input::new(input)
+        .h_auto()
+        .py(px(style::input_field::PY))
+        .px(px(style::input_field::PX))
+        .line_height(relative(style::input_field::LINE_HEIGHT))
+        .text_size(px(style::font::INPUT))
 }
 
 /// 打开系统「选择文件夹」对话框，选中后把路径写回给定输入框。
@@ -3154,13 +3309,15 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
-                        this.table.update(cx, |t, cx| t.delegate_mut().close_popover(cx));
+                        this.table
+                            .update(cx, |t, cx| t.delegate_mut().close_popover(cx));
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, _ev, _window, cx| {
-                        this.table.update(cx, |t, cx| t.delegate_mut().close_popover(cx));
+                        this.table
+                            .update(cx, |t, cx| t.delegate_mut().close_popover(cx));
                     }),
                 )
                 .child(
@@ -3179,9 +3336,9 @@ impl AppView {
                                         .with_easing(style::motion::ease_primary()),
                                     move |this, delta| {
                                         // 不透明卡不做 opacity 淡入，只做位移收敛。
-                                        this.top(px(
-                                            (1.0 - delta) * enter_sign * style::motion::offset::POPOVER,
-                                        ))
+                                        this.top(px((1.0 - delta)
+                                            * enter_sign
+                                            * style::motion::offset::POPOVER))
                                     },
                                 ),
                             ),
@@ -3244,7 +3401,10 @@ impl AppView {
                         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                         .child(menu)
                         .with_animation(
-                            ("ctxmenu-in", ((x.to_bits() as usize) << 32) | y.to_bits() as usize),
+                            (
+                                "ctxmenu-in",
+                                ((x.to_bits() as usize) << 32) | y.to_bits() as usize,
+                            ),
                             Animation::new(style::motion::dur::CTX_MENU)
                                 .with_easing(style::motion::ease_primary()),
                             move |this, delta| {
@@ -3287,23 +3447,27 @@ impl Render for AppView {
             Page::About => self.render_about_page(window, cx).into_any_element(),
         };
         let page_seq = self.nav_anim_seq;
-        let body = h_flex().flex_1().min_h_0().child(self.render_sidebar(cx)).child(
-            v_flex()
-                .flex_1()
-                .size_full()
-                .relative()
-                .overflow_hidden()
-                .child(page_content)
-                .with_animation(
-                    ("page-transition", page_seq),
-                    Animation::new(style::motion::dur::PAGE)
-                        .with_easing(style::motion::ease_primary()),
-                    |this, delta| {
-                        this.opacity(delta)
-                            .left(px((1.0 - delta) * style::motion::offset::PAGE))
-                    },
-                ),
-        );
+        let body = h_flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.render_sidebar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(page_content)
+                    .with_animation(
+                        ("page-transition", page_seq),
+                        Animation::new(style::motion::dur::PAGE)
+                            .with_easing(style::motion::ease_primary()),
+                        |this, delta| {
+                            this.opacity(delta)
+                                .left(px((1.0 - delta) * style::motion::offset::PAGE))
+                        },
+                    ),
+            );
         let content = v_flex()
             .size_full()
             .child(self.render_title_bar(window, cx))
@@ -3334,7 +3498,9 @@ impl Render for AppView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _w, cx| {
-                        let was = this.table.update(cx, |t, _cx| t.delegate_mut().end_col_drag());
+                        let was = this
+                            .table
+                            .update(cx, |t, _cx| t.delegate_mut().end_col_drag());
                         if was {
                             cx.notify();
                         }

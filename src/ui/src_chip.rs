@@ -19,7 +19,7 @@
 //! |----------|----------------------------------|--------------------------------------------------|
 //! | 字号     | LABEL 11                         | SECONDARY 12                                     |
 //! | 内边距   | 2·8                              | 6·12 + gap 6（图标位）                           |
-//! | 圆角     | rounded_full                     | radius::PILL                                     |
+//! | 圆角     | rounded_full                     | rounded_full                                     |
 //! | 背景     | secondary                        | active→primary / 否→background                   |
 //! | 文字     | muted_foreground                 | active→primary_foreground / 否→muted_foreground  |
 //! | 边框     | border                           | active→primary / 否→border                       |
@@ -106,7 +106,7 @@ fn selector_pill(
         .gap(px(dims::SRC_PILL_GAP))
         .px(px(dims::SRC_PILL_PX))
         .py(px(dims::SRC_PILL_PY))
-        .rounded(px(radius::PILL))
+        .rounded_full()
         .border_1()
         .border_color(border_color)
         .bg(bg)
