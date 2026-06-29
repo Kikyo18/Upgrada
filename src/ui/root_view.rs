@@ -229,16 +229,30 @@ fn modal_visual(progress: f32, closing: bool) -> ModalVisual {
         // 比卡面更实而浮出矩形，且与 fill 取值无关、调曲线治不了。alpha 方案让色块作为卡的**子元素**，
         // 实际不透明度 = 卡 `opacity(p)` × 块 `fill`，块永不会比卡面更实。
         //
-        // fill 与 opacity **锁步即可**（都 = p）：alpha 模型下色块有效 alpha = `p × p = p²`，天然慢于
-        // 卡面的 `p` → 前段色块本就比卡面更淡、不抢跑；不必再叠幂曲线（叠了反而 `p³`、临近就位才突现）。
+        // **fill 必须「门控延后」、不能与 opacity 锁步**——这是前几轮反复「没改善」的关键。
+        // gpui 无分组合成下，「卡片淡入」+「灰盒最终是灰的」两个目标，在**调色层面无解**：只要灰盒终态
+        // 是灰、整卡又在暗遮罩上做 opacity 淡入，灰盒在淡入过程中就**必然**从白逐渐偏向灰，任何连续 fill
+        // 曲线（p、p³…）都只是挪动这个偏离的时刻、消不掉它。锁步 `fill=p` 时 p=0.5 灰盒已半灰、全程可辨；
+        // 锁步 `p³` 时 p=0.5 仍有 0.13 的灰在悄悄爬 → 都看着「白卡上浮着灰方块」。
+        // 唯一的结构解是**前段把 fill 真正钉在 0**（灰盒全透明、根本不画 → 与卡面逐像素相等、绝无偏离），
+        // 只在 `p>=FILL_GATE`（临近就位）后用 smoothstep 平滑拉到 1：观感是「纯白卡淡入上滑 → 落定时灰盒
+        // 静静显出」。注意是**硬 0**而非「很小的值」，中段才不会有灰悄悄爬升（这是与 p³ 的本质差别）。
         //
         // 预热帧（progress 恰为 0）仍须隐身：p≈0 时 opacity 归零，让那一帧（子组件首次布局 / 文本
-        // shaping）不可见；第一真实帧 p>0 起整卡从透明浮现（此刻 fill≈0、色块全透明、只见纯白卡面）。
+        // shaping）不可见；第一真实帧 p>0 起整卡从透明浮现（此刻 fill=0、色块全透明、只见纯白卡面）。
+        const FILL_GATE: f32 = 0.7;
+        let fill = if p <= FILL_GATE {
+            0.0
+        } else {
+            // smoothstep(FILL_GATE→1)：门后平滑起步、就位处导数归零，无突现感。
+            let t = (p - FILL_GATE) / (1.0 - FILL_GATE);
+            t * t * (3.0 - 2.0 * t)
+        };
         ModalVisual {
             card_opacity: p,
             card_dy: (1.0 - p) * style::motion::offset::MODAL_ENTER,
             scrim_alpha: ((p - 0.1) / 0.9).clamp(0.0, 1.0),
-            card_fill: p,
+            card_fill: fill,
         }
     }
 }
@@ -274,31 +288,36 @@ mod tests {
 
     #[test]
     fn modal_open_fades_in_with_synced_fill() {
-        // 进场 = 明显淡入 + 上滑 + 色块 alpha 淡入（两个旋钮，锁步推进）：
+        // 进场 = 明显淡入 + 上滑 + 色块 alpha **门控延后**显形：
         // - card_opacity 全程 0→1 淡入（承载「面板整体浮入」）；
-        // - card_fill 0→1 锁步同步，但作用于色块的 **alpha**（非向白 lerp）。色块是卡的子元素，
-        //   实际不透明度 = 卡 opacity(p) × fill = p²，已天然慢于卡面的 p（自带滞后，无需再加幂曲线）；
-        //   fill=0 时色块全透明、不画第二层 → 卡白底单层透出、与卡面逐像素相等（零分层）。
+        // - card_fill 在 p<=FILL_GATE(0.7) 期间**硬钉 0**（色块全透明、根本不画 → 与卡面逐像素相等、
+        //   绝无灰盒偏离），仅 p>0.7 后 smoothstep 平滑拉到 1。这是消除「白卡上浮着灰方块」的结构解，
+        //   不是连续曲线（p、p³ 都会让中段有灰悄悄爬升 → 实测没改善）。
         let warmup = modal_visual(0.0, false);
         let early = modal_visual(0.2, false);
-        let stable = modal_visual(0.5, false);
+        let mid = modal_visual(0.5, false);
+        let gate = modal_visual(0.7, false);
+        let late = modal_visual(0.85, false);
         let done = modal_visual(1.0, false);
 
         // opacity 全程淡入：p=0 透明、单调递增、p=1 满。
         assert_eq!(warmup.card_opacity, 0.0, "起点透明（兼作预热帧隐身）");
-        assert!(early.card_opacity < stable.card_opacity, "opacity 随进度递增（淡入）");
+        assert!(early.card_opacity < mid.card_opacity, "opacity 随进度递增（淡入）");
         assert!((done.card_opacity - 1.0).abs() < 1e-6, "就位时整卡不透明");
-        // card_fill 与 opacity 锁步：低进度趋 0（色块 alpha→0、不画 → 不分层）、就位时 1（本色）。
-        assert!(early.card_fill < stable.card_fill, "fill 随进度递增（色块逐渐显本色）");
+        // 门控前 fill 必须**硬 0**：色块全透明、不画第二层 → 灰盒在前大半程绝不显灰（结构解的核心）。
+        assert_eq!(warmup.card_fill, 0.0, "起点色块全透明");
+        assert_eq!(early.card_fill, 0.0, "门控前(p=0.2)色块硬钉 0、不画");
+        assert_eq!(mid.card_fill, 0.0, "门控前(p=0.5)色块仍硬钉 0——与卡面逐像素相等");
+        assert_eq!(gate.card_fill, 0.0, "恰在门控点(p=0.7)仍为 0");
+        // 门控后才显形并单调拉到本色。
+        assert!(late.card_fill > 0.0, "过门控后(p=0.85)色块开始显形");
+        assert!(late.card_fill < 1.0, "过门控后但未就位时尚未满色");
         assert!((done.card_fill - 1.0).abs() < 1e-6, "就位时色块恢复本色");
-        assert!(warmup.card_fill <= 0.001, "起点色块完全透明（不画第二层）");
-        // alpha 方案下 fill 与 opacity 锁步即可：实际色块 alpha = p×fill = p² 已自带滞后，
-        // 不再叠幂曲线（否则 p⁴、色块末尾突现）。锁住「fill 恰等于 opacity」防回退到幂曲线补偿。
-        assert!((stable.card_fill - stable.card_opacity).abs() < 1e-6, "fill 与 opacity 锁步");
-        assert!((early.card_fill - early.card_opacity).abs() < 1e-6, "fill 与 opacity 锁步");
+        // fill 在前段与 opacity **解耦**（不再锁步）：这正是修复点——锁步必然让灰盒中段浮现。
+        assert!(mid.card_fill < mid.card_opacity, "中段 fill 远低于 opacity（门控延后）");
         // 位移仍随进度收敛：越靠后越接近就位（dy→0）。
-        assert!(early.card_dy > stable.card_dy);
-        assert!(stable.card_dy > done.card_dy);
+        assert!(early.card_dy > mid.card_dy);
+        assert!(mid.card_dy > done.card_dy);
     }
 }
 
