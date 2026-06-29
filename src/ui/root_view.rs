@@ -7,7 +7,6 @@ use gpui_component::{
     ActiveTheme, Icon, IndexPath, InteractiveElementExt, Root, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
     description_list::{DescriptionItem, DescriptionList},
-    dialog::DialogButtonProps,
     h_flex,
     input::{Input, InputState},
     notification::Notification,
@@ -90,6 +89,22 @@ const TITLE_BAR_H: f32 = 34.;
 /// 从完全关闭打开时额外保留一个不可见预热帧：Input / 图标 / 滚动壳等子组件会先完成一次布局、
 /// prepaint 与文本 shaping，下一帧再启动可见入场。这样进场首帧就是稳定布局，不暴露组件首帧跳变。
 ///
+/// 当前激活的居中模态。`None` = 无模态。
+///
+/// 「编辑/添加工具」与「添加/编辑目录」共用同一套 `ModalAnim` + `modal_fill` 动画机和
+/// `modal_shell` 外壳，本枚举只表达**当前渲染哪一个模态的内容**。两者各自的下标语义
+/// （被编辑工具 / 被编辑目录）分别存在 `edit_tool_idx` / `dir_edit_idx`，不塞进枚举 payload，
+/// 避免 match 处处解包。单一状态机天然互斥：同一时刻只渲染一个模态。
+#[derive(Clone, Copy, PartialEq)]
+enum ActiveModal {
+    /// 无模态。
+    None,
+    /// 编辑/添加工具（下标见 `edit_tool_idx`）。
+    EditTool,
+    /// 添加/编辑目录（下标见 `dir_edit_idx`）。
+    DirForm,
+}
+
 /// `progress`：0 = 完全关闭（不可见），1 = 完全打开。渲染据它算 top（进场）/ opacity（退场）/ scrim。
 #[derive(Clone, Copy)]
 struct ModalAnim {
@@ -431,11 +446,13 @@ pub struct AppView {
     table: Entity<TableState<ToolTableDelegate>>,
     /// 表格渲染宿主。它把自绘表格包装成独立 view，供 `.cached()` 隔离弹卡动画重渲染。
     table_host: Entity<TableHost>,
-    // 「编辑工具」居中模态对话框表单
-    /// 编辑表单是否展开（居中模态对话框）
-    show_edit_modal: bool,
+    // 「编辑工具」/「目录表单」共用的居中模态对话框
+    /// 当前激活的居中模态（None=无 / EditTool=编辑工具 / DirForm=目录表单）。
+    active_modal: ActiveModal,
     /// 当前编辑的工具索引（None = 添加新工具，Some(idx) = 编辑已有工具）
     edit_tool_idx: Option<usize>,
+    /// 当前编辑的目录库索引（None = 添加新目录，Some(idx) = 编辑已有目录）。
+    dir_edit_idx: Option<usize>,
     /// 编辑模态进出场动画的逐帧驱动状态（progress 0=关闭 1=打开）。取代旧的
     /// `edit_modal_seq` 与 `edit_modal_closing` 的 `with_animation` 方案——见 `ModalAnim` 文档。
     /// 关闭时 retarget(0)，progress 落回 0 即在渲染中触发真正卸载（不再用 seq 改 id，故子树滚动状态全程稳定不丢）。
@@ -472,8 +489,8 @@ pub struct AppView {
     toast: Option<ToastMsg>,
     /// toast 进场动画序号：每次推送 +1，作为 `with_animation` id 触发重播。
     toast_seq: usize,
-    /// 编辑模态进出场动画的「色块上色进度」（0=所有高对比色块融入卡背景色、不分层；1=各自本色）。
-    /// 每帧由 `render_edit_modal` 据 `modal_visual().card_fill` 写入，供模态内各色块渲染读取，
+    /// 居中模态进出场动画的「色块上色进度」（0=所有高对比色块融入卡背景色、不分层；1=各自本色）。
+    /// 每帧由 `render_active_modal` 据 `modal_visual().card_fill` 写入，供模态内各色块渲染读取，
     /// 实现「整卡 opacity 淡入 + 色块同步融色」二者并存而不分层（见 `modal_visual` 注释）。
     /// 瞬态渲染态，故不参与持久化；非模态期间值无意义（默认 1.0=本色）。
     modal_fill: f32,
@@ -600,9 +617,10 @@ impl AppView {
             nav_anim_seq: 0,
             table,
             table_host,
-            show_edit_modal: false,
+            active_modal: ActiveModal::None,
             modal_anim: ModalAnim::idle(),
             edit_tool_idx: None,
+            dir_edit_idx: None,
             edit_name_input,
             edit_dir_input,
             edit_repo_input,
@@ -693,110 +711,82 @@ impl AppView {
             .map(|d| d.path.clone())
     }
 
-    /// 打开「新增目录」弹窗。用 `.confirm()`：自带「确定/取消」、点遮罩（旁边）不关闭、无右上角关闭叉。
-    fn open_add_dir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 每次打开先清空，呈现空白表单。
-        self.clear_library_inputs(window, cx);
+    /// 打开「添加 / 编辑目录」模态表单。`idx` = None 为添加（空白表单），Some(i) 为编辑
+    /// （预填第 i 个目录的名称/路径/描述）。走与编辑工具一致的自绘模态外壳 `modal_shell`，
+    /// 共用同一套 `ModalAnim`，进出场动画统一。
+    fn open_dir_form(&mut self, idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.dir_edit_idx = idx;
+        self.active_modal = ActiveModal::DirForm;
+        // 进场：目标进度设为 1（中途反向打开会从眼下 progress 平滑续接，见 ModalAnim）。
+        self.modal_anim.retarget(1.0);
 
-        let weak = cx.entity().downgrade();
-        let name_input = self.lib_name_input.clone();
-        let path_input = self.lib_path_input.clone();
-        let desc_input = self.lib_desc_input.clone();
-
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let weak_ok = weak.clone();
-            let weak_cancel = weak.clone();
-            let (name_input, path_input, desc_input) =
-                (name_input.clone(), path_input.clone(), desc_input.clone());
-
-            // 一个「标签 + 输入框」竖排字段。
-            let field = |label: &str, input: &Entity<InputState>| {
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(style::font::PX_12_5))
-                            .child(label.to_string()),
-                    )
-                    .child(spec_input(input))
-            };
-
-            dialog
-                .title("添加目录")
-                .w(px(440.))
-                .confirm()
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("添加")
-                        .cancel_text("取消"),
-                )
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .p_2()
-                        .child(field("名称", &name_input))
-                        // 路径：输入框 + 「浏览…」按钮（打开系统文件夹选择器）。
-                        .child({
-                            let path_input_for_btn = path_input.clone();
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_size(px(style::font::PX_12_5)).child("路径"))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(div().flex_1().child(spec_input(&path_input)))
-                                        .child(
-                                            // my.html `.ebtn-side`：font12 + 文件夹图标（独立类，
-                                            // 字号对齐 .sm 档；与输入框等高靠并排 items_center 近似）。
-                                            btn("browse-dir")
-                                                .sm()
-                                                .icon("icons/folder.svg")
-                                                .label("浏览…")
-                                                .on_click(move |_ev, window, cx| {
-                                                    pick_dir_into(&path_input_for_btn, window, cx);
-                                                }),
-                                        ),
-                                )
-                        })
-                        .child(field("描述（可选）", &desc_input)),
-                )
-                // 确定：校验通过才落库并关闭；名称/路径为空则返回 false 保持弹窗打开。
-                .on_ok(move |_ev, window, cx| {
-                    let mut committed = false;
-                    let _ = weak_ok.update(cx, |this, cx| {
-                        committed = this.commit_library_dir(window, cx);
-                    });
-                    committed
-                })
-                // 取消：清空表单并关闭。
-                .on_cancel(move |_ev, window, cx| {
-                    let _ =
-                        weak_cancel.update(cx, |this, cx| this.clear_library_inputs(window, cx));
-                    true
-                })
-        });
+        match idx {
+            Some(i) => {
+                // 编辑：预填该目录的字段。
+                if let Some(d) = self.config.install_dirs.get(i) {
+                    let name = d.name.clone();
+                    let path = d.path.to_string_lossy().to_string();
+                    let description = d.description.clone();
+                    self.lib_name_input
+                        .update(cx, |s, cx| s.set_value(name, window, cx));
+                    self.lib_path_input
+                        .update(cx, |s, cx| s.set_value(path, window, cx));
+                    self.lib_desc_input
+                        .update(cx, |s, cx| s.set_value(description, window, cx));
+                }
+            }
+            None => {
+                // 添加：清空呈现空白表单。
+                self.clear_library_inputs(window, cx);
+            }
+        }
+        cx.notify();
     }
 
-    /// 读弹窗表单 → 落库 → 持久化 → 刷新下拉。成功返回 true（关闭弹窗），名称/路径为空返回 false（保持打开）。
-    fn commit_library_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 提交目录表单（添加或就地编辑）：读三输入 → 校验非空（空则不提交、保持打开）→
+    /// 按 `dir_edit_idx` 决定 push 新条目还是就地更新 → 默认目录跟随（编辑改了 path 且旧 path
+    /// 正是默认目录时一并更新）→ 保存配置 → 刷新下拉 → 关闭模态 → 成功 toast。
+    fn commit_dir_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.lib_name_input.read(cx).value().trim().to_string();
         let path = self.lib_path_input.read(cx).value().trim().to_string();
         let description = self.lib_desc_input.read(cx).value().trim().to_string();
+        // 必填校验：名称/路径任一为空则不提交，保持模态打开（用户继续填）。
         if name.is_empty() || path.is_empty() {
-            return false;
+            return;
         }
-        self.config.install_dirs.push(InstallDir {
-            name,
-            path: PathBuf::from(&path),
-            description,
-        });
+        let new_path = PathBuf::from(&path);
+
+        match self.dir_edit_idx {
+            Some(i) if i < self.config.install_dirs.len() => {
+                // 就地编辑：若旧 path 正是当前默认目录，改后让默认目录跟随到新 path，
+                // 避免默认目录引用落空（refresh_dir_selects 按 path 匹配选中项）。
+                let old_path = self.config.install_dirs[i].path.clone();
+                if self.config.default_install_dir == old_path {
+                    self.config.default_install_dir = new_path.clone();
+                }
+                let d = &mut self.config.install_dirs[i];
+                d.name = name.clone();
+                d.path = new_path;
+                d.description = description;
+            }
+            _ => {
+                // 添加。
+                self.config.install_dirs.push(InstallDir {
+                    name: name.clone(),
+                    path: new_path,
+                    description,
+                });
+            }
+        }
+
         if let Err(e) = config::save(&self.config, &self.config_path) {
             log::error!("保存配置失败: {e:#}");
+            self.push_toast(format!("保存失败: {e}"), ToastKind::Error, cx);
+            return;
         }
-        self.clear_library_inputs(window, cx);
         self.refresh_dir_selects(window, cx);
-        cx.notify();
-        true
+        self.request_close_edit_modal(cx);
+        self.push_toast(format!("已保存：{name}"), ToastKind::Success, cx);
     }
 
     /// 清空「新增目录」弹窗的三个输入框。
@@ -996,17 +986,18 @@ impl AppView {
     /// 故子树里 `overflow_y_scrollbar` 的滚动状态不会因 id 变动而丢失（治「关闭闪回顶部」）。
     /// 从完全关闭打开时，第一帧保持 progress=0 只做不可见预热；仍在过渡中则请求下一帧；
     /// progress 落到 0（关闭到底）则真正卸载。
-    fn render_edit_modal(
+    /// 渲染当前激活的居中模态：先推进动画一帧、必要时（关闭到底）卸载，再按 `active_modal`
+    /// 分派到具体内容（编辑工具 / 目录表单）。外壳骨架与动画包络由 `modal_shell` 统一提供。
+    ///
+    /// **本帧渲染哪个**用进入时快照的 `which`，而非卸载后的 `active_modal`：卸载会把
+    /// `active_modal` 置 `None`（同帧外层 `.when` 已按旧值求值、仍要渲染这一不可见残影帧），
+    /// 用 `which` 才能保证残影帧渲染的是正在退场的那个模态、不串内容。
+    fn render_active_modal(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_new = self.edit_tool_idx.is_none();
-        let title = if is_new {
-            "添加工具"
-        } else {
-            "编辑工具"
-        };
+    ) -> AnyElement {
+        let which = self.active_modal;
 
         // 推进动画一帧：用推进后的 progress 渲染本帧。
         let progress = self.modal_anim.step();
@@ -1016,159 +1007,187 @@ impl AppView {
         if self.modal_anim.active() {
             // 仍在过渡：请求下一帧继续推进。
             window.request_animation_frame();
-        } else if closing && self.show_edit_modal {
+        } else if closing && self.active_modal != ActiveModal::None {
             // 关闭动画已播完（progress 落到 0）：此刻才真正卸载。
-            // 本帧外层 `.when(show_edit_modal)` 已用旧的 true 求值过、仍渲染了（不可见的）modal；
+            // 本帧外层 `.when(active_modal != None)` 已用旧的非 None 求值过、仍渲染了（不可见的）modal；
             // 必须 `cx.notify()` 主动调度下一帧，否则 `.when` 不会重新求值 → 这层全屏
             // `inset_0 + stop_propagation` 的遮罩透明赖在树上、吞掉所有点击（关闭后 UI 点不动）。
-            // 置 false 后下一帧 `.when` 为假即移除，render_edit_modal 不再被调、notify 不再触发，
-            // 故只多一帧、自然终止。
-            self.show_edit_modal = false;
+            // 置 None 后下一帧 `.when` 为假即移除，render_active_modal 不再被调、notify 不再触发，
+            // 故只多一帧、自然终止。两套模态的瞬态选择都在此统一清掉。
+            self.active_modal = ActiveModal::None;
             self.edit_tool_idx = None;
+            self.dir_edit_idx = None;
             self.edit_exe_expanded = false;
             self.edit_adv_expanded = false;
             self.edit_entry_selected = None;
             cx.notify();
         }
 
-        let theme = cx.theme();
-        let bg = theme.background;
-        let border = theme.border;
-        let radius_lg = theme.radius_lg;
-        let overlay = theme.overlay;
-
         // 由统一 progress（0=关闭 1=打开，step 已含方向对应的缓动曲线）派生视觉态。
-        // 对齐 design/my.html：编辑面板作为一张完整卡片入场，内部控件不再拆分时序。
         let visual = modal_visual(progress, closing);
-        // 把「色块上色进度」落到字段，供 render_edit_form 链路里各高对比色块读取（见 modal_visual 头注）：
+        // 把「色块上色进度」落到字段，供各高对比色块读取（见 modal_visual 头注）：
         // 整卡 opacity 淡入 + 色块底色同步 lerp 向卡背景色，二者并存而不分层。
         self.modal_fill = visual.card_fill;
 
-        // 外壳只负责承载两层：①全窗纯视觉压暗层；②从标题栏下方开始的鼠标拦截层。
-        // 视觉层没有任何交互 API，不插入 hitbox；拦截层避开标题栏，让标题栏拖窗命中路径保持原样。
-        div()
-            .absolute()
-            .inset_0()
-            // ① 全窗纯视觉压暗层：只绘制、不接管鼠标，标题栏和内容区用同一进度同步变暗。
+        match which {
+            ActiveModal::DirForm => self.render_dir_modal_inner(visual, cx).into_any_element(),
+            // EditTool 及 None（卸载残影帧）都渲染编辑工具内容。
+            _ => self.render_edit_modal_inner(visual, cx).into_any_element(),
+        }
+    }
+
+    /// 「编辑/添加工具」模态的具体内容（标题 / 来源 chip / 表单 / 取消保存按钮）。
+    /// 动画推进与卸载在 `render_active_modal`，外壳骨架在 `modal_shell`。
+    fn render_edit_modal_inner(
+        &mut self,
+        visual: ModalVisual,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_new = self.edit_tool_idx.is_none();
+        let title = if is_new {
+            "添加工具"
+        } else {
+            "编辑工具"
+        };
+
+        let theme = cx.theme();
+        let border = theme.border;
+
+        // 头部附加元素：编辑（非新增）时显示来源 chip。
+        let header_extra: Option<AnyElement> = if is_new {
+            None
+        } else {
+            Some(src_chip("GitHub", SrcChipVariant::Display, cx).into_any_element())
+        };
+
+        // 底部按钮：取消 / 保存。
+        let footer = h_flex()
+            .flex_shrink_0()
+            .justify_end()
+            .gap_2()
+            .p(px(style::dims::MODAL_PAD))
+            .border_t_1()
+            .border_color(border)
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(overlay.opacity(visual.scrim_alpha)),
+                btn("cancel-edit")
+                    .label("取消")
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.request_close_edit_modal(cx);
+                    })),
             )
-            // ② 鼠标拦截层 + 对话框容器
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // 遮罩从标题栏下方起，避免把可拖动主窗口的标题栏命中区盖住。
-                    .top(px(TITLE_BAR_H))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
-                    // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
-                    .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                        cx.stop_propagation();
+                btn("save-edit")
+                    .primary()
+                    .icon("icons/save.svg")
+                    .label("保存")
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.save_edit_form(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        modal_shell(
+            SharedString::from(title),
+            style::dims::MODAL_W,
+            header_extra,
+            self.render_edit_form(cx).into_any_element(),
+            footer,
+            visual,
+            Box::new(cx.listener(|this, _ev, _window, cx| {
+                this.request_close_edit_modal(cx);
+            })),
+            cx,
+        )
+    }
+
+    /// 「添加/编辑目录」模态的具体内容（标题 / 三字段表单 / 取消提交按钮）。
+    /// 动画推进与卸载在 `render_active_modal`，外壳骨架在 `modal_shell`。
+    fn render_dir_modal_inner(
+        &mut self,
+        visual: ModalVisual,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_new = self.dir_edit_idx.is_none();
+        let title = if is_new { "添加目录" } else { "编辑目录" };
+
+        let theme = cx.theme();
+        let border = theme.border;
+
+        // 底部按钮：取消 / 添加或保存。新增用 plus 图标 + 「添加」，编辑用 save 图标 + 「保存」。
+        let footer = h_flex()
+            .flex_shrink_0()
+            .justify_end()
+            .gap_2()
+            .p(px(style::dims::MODAL_PAD))
+            .border_t_1()
+            .border_color(border)
+            .child(
+                btn("cancel-dir")
+                    .label("取消")
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.request_close_edit_modal(cx);
+                    })),
+            )
+            .child(
+                btn("save-dir")
+                    .primary()
+                    .icon(if is_new {
+                        "icons/plus.svg"
+                    } else {
+                        "icons/save.svg"
                     })
-                    .child(
-                        // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。
-                        // 关键：`max_h` 给整卡封顶，中段 `flex_1().min_h_0()` 才能在内容超高时
-                        // **收缩并滚动**——少了 `min_h_0`，flex 子项不会缩到内容高度以下，于是卡片
-                        // 撑过 max_h、底部按钮被挤出窗口（这正是「按钮没了 / 内容溢出」的根因）。
-                        // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
-                        v_flex()
-                            .w(px(style::dims::MODAL_W)) // E-003: 对齐 .edit-dlg 540px
-                            .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
-                            .bg(bg)
-                            .rounded(radius_lg)
-                            .shadow_lg()
-                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                                // gpui 的空 handler **不会**自动阻断冒泡——必须显式 stop_propagation，
-                                // 否则点「保存」的 mouse_down 会冒泡到遮罩层 → close_edit_modal 先跑、
-                                // 模态对话框连同保存按钮一起销毁，mouse_up 时按钮已不在 → on_click 永不触发。
-                                cx.stop_propagation();
-                            })
-                            // 头部：标题 + 来源 chip + 关闭按钮（flex-none，自然高度常驻）。
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .justify_between()
-                                    .items_center()
-                                    .p_4()
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(style::font::SEC_H))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(title),
-                                            )
-                                            // E-004: 添加来源 chip
-                                            .when(!is_new, |this| {
-                                                this.child(src_chip(
-                                                    "GitHub",
-                                                    SrcChipVariant::Display,
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("close-edit")
-                                            .size(px(style::dims::CONTROL_MD))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(style::radius::MD))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(cx.theme().secondary))
-                                            .child(
-                                                Icon::empty()
-                                                    .path("icons/x.svg")
-                                                    .size(px(style::dims::ICON_SM)),
-                                            )
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.request_close_edit_modal(cx);
-                                            })),
-                                    ),
-                            )
-                            // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」，
-                            // 表单内容只管自己的布局（用 `w_full`）。
-                            .child(scroll_form(style::dims::MODAL_W, self.render_edit_form(cx)))
-                            // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .justify_end()
-                                    .gap_2()
-                                    .p_4()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .child(btn("cancel-edit").label("取消").on_click(cx.listener(
-                                        |this, _ev, _window, cx| {
-                                            this.request_close_edit_modal(cx);
-                                        },
-                                    )))
-                                    .child(
-                                        btn("save-edit")
-                                            .primary()
-                                            .icon("icons/save.svg")
-                                            .label("保存")
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.save_edit_form(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .opacity(visual.card_opacity)
-                            .top(px(visual.card_dy))
-                            .relative(),
-                    ),
+                    .label(if is_new { "添加" } else { "保存" })
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.commit_dir_form(window, cx);
+                    })),
             )
+            .into_any_element();
+
+        modal_shell(
+            SharedString::from(title),
+            style::dims::MODAL_W,
+            None, // 目录表单头部无附加 chip
+            self.render_dir_form(cx).into_any_element(),
+            footer,
+            visual,
+            Box::new(cx.listener(|this, _ev, _window, cx| {
+                this.request_close_edit_modal(cx);
+            })),
+            cx,
+        )
+    }
+
+    /// 渲染目录表单内容（三字段：名称 / 路径+浏览 / 描述）。全部复用既有 `render_form_field*` helper，
+    /// 与编辑工具表单同一套留白/字号/必填星号规范。
+    fn render_dir_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_4()
+            .p(px(style::dims::MODAL_PAD))
+            // 名称（必填）
+            .child(self.render_form_field(
+                "名称",
+                &self.lib_name_input,
+                Some("如 开发工具"),
+                true,
+                cx,
+            ))
+            // 路径（必填，带浏览按钮）
+            .child(self.render_form_field_with_browse(
+                "路径",
+                &self.lib_path_input,
+                true,
+                Some("如 D:\\dev\\bin"),
+                cx,
+            ))
+            // 描述（可选）
+            .child(self.render_form_field(
+                "描述（可选）",
+                &self.lib_desc_input,
+                None,
+                false,
+                cx,
+            ))
     }
 
     /// 渲染编辑表单内容。
@@ -1182,7 +1201,7 @@ impl AppView {
         v_flex()
             .w_full()
             .gap_4()
-            .p_4()
+            .p(px(style::dims::MODAL_PAD))
             // 名称
             .child(self.render_form_field("名称", &self.edit_name_input, None, true, cx)) // E-006: 必填
             // 安装目录
@@ -2327,7 +2346,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.edit_tool_idx = tool_idx;
-        self.show_edit_modal = true;
+        self.active_modal = ActiveModal::EditTool;
         // 进场：目标进度设为 1。若上一次关闭动画未播完就重新打开，retarget 会从眼下 progress
         // 平滑续接到 1（不跳变）；若已完全关闭（progress=0）则从头淡入。
         self.modal_anim.retarget(1.0);
@@ -2396,11 +2415,11 @@ impl AppView {
         cx.notify();
     }
 
-    /// 请求关闭编辑表单：把动画目标设为 0（淡出 + 下沉），**不立即卸载**。
+    /// 请求关闭当前模态（编辑工具 / 目录表单共用）：把动画目标设为 0（淡出 + 下沉），**不立即卸载**。
     ///
-    /// 逐帧驱动下，卸载时机由 `render_edit_modal` 在 `progress` 落到 0（出场播完）时决定——无需
-    /// 定时器、无需 seq 防竞态：中途若再点开，`open_edit_modal` 把 target 改回 1，progress 从眼下
-    /// 位置平滑回弹，天然续接。`cx.notify()` 触发一次渲染，由它发起后续 `request_animation_frame`。
+    /// 逐帧驱动下，卸载时机由 `render_active_modal` 在 `progress` 落到 0（出场播完）时决定——无需
+    /// 定时器、无需 seq 防竞态：中途若再点开，`open_edit_modal` / `open_dir_form` 把 target 改回 1，
+    /// progress 从眼下位置平滑回弹，天然续接。`cx.notify()` 触发一次渲染，由它发起后续 `request_animation_frame`。
     fn request_close_edit_modal(&mut self, cx: &mut Context<Self>) {
         self.modal_anim.retarget(0.0);
         cx.notify();
@@ -2969,12 +2988,33 @@ impl AppView {
                                 .child(name),
                         )
                         .child(dbody)
-                        // `.dacts`：删除按钮（ghost sm）。
-                        .child(btn(("del-dir", ix)).ghost().sm().label("删除").on_click(
-                            cx.listener(move |this, _ev, window, cx| {
-                                this.remove_library_dir(ix, window, cx)
-                            }),
-                        ));
+                        // `.dacts`：编辑（描边默认变体 + 铅笔）+ 删除（danger 变体 + 垃圾桶），
+                        // gap 6 对齐 my.html。静止态即带边框/红字，affordance 明确（弃旧 ghost 纯文字，
+                        // 见 [[btn-self-drawn]] danger 变体）；图标走 ICONS 表既有 edit/trash。
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap(px(6.))
+                                .child(
+                                    btn(("edit-dir", ix))
+                                        .sm()
+                                        .icon("icons/edit.svg")
+                                        .label("编辑")
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            this.open_dir_form(Some(ix), window, cx)
+                                        })),
+                                )
+                                .child(
+                                    btn(("del-dir", ix))
+                                        .danger()
+                                        .sm()
+                                        .icon("icons/trash.svg")
+                                        .label("删除")
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            this.remove_library_dir(ix, window, cx)
+                                        })),
+                                ),
+                        );
                 list = list.child(row);
             }
             list.into_any_element()
@@ -3004,7 +3044,7 @@ impl AppView {
                     .child(
                         btn("add-dir").primary().icon("icons/plus.svg").label("添加目录").on_click(
                             cx.listener(|this, _ev, window, cx| {
-                                this.open_add_dir_dialog(window, cx)
+                                this.open_dir_form(None, window, cx)
                             }),
                         ),
                     ),
@@ -3360,6 +3400,134 @@ fn render_toast(toast: &ToastMsg, cx: &App) -> AnyElement {
             },
         ))
         .into_any_element()
+}
+
+/// 模态关闭回调类型 —— 头部关闭叉的点击处理。由调用方预先 `cx.listener(...)` 绑定后装箱传入
+/// （`modal_shell` 是自由函数、不持 `&mut Context`，故回调须装箱）。抽成别名以免复杂类型散落。
+type ModalCloseHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// 通用居中模态外壳 —— 把「全窗压暗层 + 标题栏避让的鼠标拦截层 + 三段式卡片（头/可滚动表单/底）
+/// + 进出场动画包络」收成一个可复用单元，供编辑工具、添加/编辑目录等所有居中模态共用。
+///
+/// **职责切分**：本壳只管外层 chrome（遮罩、避让、卡片骨架、`MODAL_PAD` 留白、动画 opacity/位移/
+/// scrim）；调用方只提供与具体内容相关的部分——标题、宽度、可选的头部附加元素（如来源 chip）、
+/// 表单 body、底部按钮 footer、关闭回调。这样「模态长什么样」是单一真相源，新模态零成本接入。
+///
+/// **为什么回调用 `Box<dyn Fn>` 而非 `&mut Context`**：本壳是自由函数、不持有 `&mut Context<AppView>`
+/// （与 `btn()`/`scroll_form` 同层）。头部关闭叉的点击回调由调用方预先 `cx.listener(...)` 绑定好、
+/// 装箱传入，壳内只负责挂到 `on_click`。footer 里各按钮的回调同理由调用方在构造 footer 时绑好。
+///
+/// `width`：卡片宽度（编辑工具与目录表单当前都传 `MODAL_W`，参数保留以备未来分化）。
+/// `visual`：当前帧动画值（`card_opacity`/`card_dy`/`scrim_alpha`），由调用方先 `modal_visual()` 算好。
+#[allow(clippy::too_many_arguments)]
+fn modal_shell(
+    title: SharedString,
+    width: f32,
+    header_extra: Option<AnyElement>,
+    body: AnyElement,
+    footer: AnyElement,
+    visual: ModalVisual,
+    on_close: ModalCloseHandler,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let bg = theme.background;
+    let border = theme.border;
+    let radius_lg = theme.radius_lg;
+    let overlay = theme.overlay;
+    let hover_bg = theme.secondary;
+
+    // 外壳承载两层：①全窗纯视觉压暗层（只绘制、不接管鼠标，标题栏与内容区同步变暗）；
+    // ②从标题栏下方起的鼠标拦截层（避开标题栏，让标题栏拖窗命中路径保持原样）。
+    div()
+        .absolute()
+        .inset_0()
+        // ① 全窗纯视觉压暗层。
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(overlay.opacity(visual.scrim_alpha)),
+        )
+        // ② 鼠标拦截层 + 对话框容器。
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                // 遮罩从标题栏下方起，避免把可拖动主窗口的标题栏命中区盖住。
+                .top(px(TITLE_BAR_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
+                // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
+                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。
+                    // 关键：`max_h` 给整卡封顶，中段 `flex_1().min_h_0()`（在 scroll_form 内）才能在
+                    // 内容超高时收缩并滚动；少了它卡片撑过 max_h、底部按钮被挤出窗口。
+                    // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
+                    v_flex()
+                        .w(px(width))
+                        .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
+                        .bg(bg)
+                        .rounded(radius_lg)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            // gpui 空 handler 不自动阻断冒泡——必须显式 stop_propagation，否则点卡内
+                            // 按钮的 mouse_down 会冒泡到遮罩、连带销毁模态，使 on_click 永不触发。
+                            cx.stop_propagation();
+                        })
+                        // 头部：标题 + 可选附加元素（如来源 chip）+ 关闭叉。
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .justify_between()
+                                .items_center()
+                                .p(px(style::dims::MODAL_PAD))
+                                .border_b_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(style::font::SEC_H))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(title),
+                                        )
+                                        .children(header_extra),
+                                )
+                                .child(
+                                    div()
+                                        .id("modal-close")
+                                        .size(px(style::dims::CONTROL_MD))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(style::radius::MD))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .child(
+                                            Icon::empty()
+                                                .path("icons/x.svg")
+                                                .size(px(style::dims::ICON_SM)),
+                                        )
+                                        .on_click(on_close),
+                                ),
+                        )
+                        // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」。
+                        .child(scroll_form(width, body))
+                        // 底部按钮区（始终贴卡底可见）。
+                        .child(footer)
+                        .opacity(visual.card_opacity)
+                        .top(px(visual.card_dy))
+                        .relative(),
+                ),
+        )
 }
 
 /// 可滚动表单壳 —— 把「纵向滚动区 + 给内容一个确定宽度基准」收成一个可复用单元。
@@ -3756,8 +3924,8 @@ impl Render for AppView {
                 )
             })
             .child(content)
-            .when(self.show_edit_modal, |root| {
-                root.child(self.render_edit_modal(window, cx))
+            .when(self.active_modal != ActiveModal::None, |root| {
+                root.child(self.render_active_modal(window, cx))
             })
             .children(self.render_popover_overlay(window, cx))
             .children(self.render_ctx_menu_overlay(window, cx))

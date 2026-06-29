@@ -37,6 +37,10 @@ enum Variant {
     Primary,
     /// `.btn.ghost`：透明底、透明边；hover→secondary 底。
     Ghost,
+    /// danger（破坏性操作，如删除）：static 红字 + 红边、透明底；hover→红浅底。图纸无此变体，
+    /// 据 NN/g「破坏性操作用 danger 色 + 明确 affordance」补；颜色走 `theme.danger` 派生的
+    /// `soft_tint`，随明暗主题翻转。
+    Danger,
 }
 
 /// 按钮尺寸档。对齐 my.html `.btn` / `.btn.sm` / `.btn.xs`（padding + font-size）。
@@ -102,6 +106,12 @@ impl Btn {
     /// `.btn.ghost`：无边框、hover 才显形。
     pub fn ghost(mut self) -> Self {
         self.variant = Variant::Ghost;
+        self
+    }
+
+    /// danger 变体：破坏性操作（删除）用，静止红字红边、hover 红浅底。
+    pub fn danger(mut self) -> Self {
+        self.variant = Variant::Danger;
         self
     }
 
@@ -178,6 +188,12 @@ impl RenderOnce for Btn {
                 theme.foreground,
                 theme.secondary,
             ),
+            // danger：用 danger 实底色推导「红字 + 红边 + 红浅底 hover」三件套，
+            // 与 style::soft_tint 同源（破坏性操作的统一视觉），随明暗主题翻转。
+            Variant::Danger => {
+                let tint = style::soft_tint(theme.danger);
+                (gpui::transparent_black(), tint.border, tint.fg, tint.bg)
+            }
         };
         let (px_x, px_y, ts) = self.size.metrics();
         let disabled = self.disabled;
