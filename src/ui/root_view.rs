@@ -73,6 +73,8 @@ pub struct ToastMsg {
 
 /// toast 在屏停留时长（my.html 未规定；取与 gpui-component notification 默认量级一致的 2.5s）。
 const TOAST_DWELL: Duration = Duration::from_millis(2500);
+/// 自绘标题栏高度。所有“避开标题栏命中区”的模态遮罩都必须引用同一高度，避免视觉和 hitbox 脱节。
+const TITLE_BAR_H: f32 = 34.;
 
 /// 编辑模态进出场动画的逐帧驱动状态（仿 `tool_table::GripAnim` 范式）。
 ///
@@ -254,13 +256,6 @@ pub struct AppView {
     /// `edit_modal_seq` 与 `edit_modal_closing` 的 `with_animation` 方案——见 `ModalAnim` 文档。
     /// 关闭时 retarget(0)，progress 落回 0 即在渲染中触发真正卸载（不再用 seq 改 id，故子树滚动状态全程稳定不丢）。
     modal_anim: ModalAnim,
-    /// 编辑模态相对「居中基准」的拖拽偏移（px）。卡片用 flex 居中，此偏移叠加在 `relative` 定位上，
-    /// 把卡片从屏幕中心搬走。每次打开模态复位为 (0,0)。
-    modal_offset: (f32, f32),
-    /// 标题栏拖拽进行中的状态：`(起始鼠标 x, 起始鼠标 y, 起始 offset_x, 起始 offset_y)`。
-    /// 由头部 `on_mouse_down` 置位，根层 `on_mouse_move` 更新 `modal_offset`，`on_mouse_up` 清空。
-    /// 与列宽拖拽同构（见根视图 `dragging_col` 一段）。
-    modal_dragging: Option<(f32, f32, f32, f32)>,
     edit_name_input: Entity<InputState>,
     edit_dir_input: Entity<InputState>,
     edit_repo_input: Entity<InputState>,
@@ -418,8 +413,6 @@ impl AppView {
             table_host,
             show_edit_modal: false,
             modal_anim: ModalAnim::idle(),
-            modal_offset: (0.0, 0.0),
-            modal_dragging: None,
             edit_tool_idx: None,
             edit_name_input,
             edit_dir_input,
@@ -845,9 +838,6 @@ impl AppView {
         let radius_lg = theme.radius_lg;
         let overlay = theme.overlay;
 
-        // 标题栏拖拽产生的相对「居中基准」偏移；叠加在动画 dy 之上，把卡片从屏幕中心搬走。
-        let (drag_dx, drag_dy) = self.modal_offset;
-
         // 由统一 progress（0=关闭 1=打开，step 已含 ease_primary）算卡片 opacity/位移、遮罩压暗、
         // pill 融色。打开时 p:0→1、关闭时 p:1→0；两向各自错峰（保留方案 E 调好的观感），中途反向
         // 因 progress 连续故平滑续接、不跳变。
@@ -867,138 +857,132 @@ impl AppView {
             (card, (1.0 - p) * 6.0, scrim, 0.0_f32)
         };
 
-        // 遮罩层 + 对话框容器
+        // 外壳只负责承载两层：①全窗纯视觉压暗层；②从标题栏下方开始的鼠标拦截层。
+        // 视觉层没有任何交互 API，不插入 hitbox；拦截层避开标题栏，让标题栏拖窗命中路径保持原样。
         div()
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            // 遮罩压暗量由 progress 驱动（错峰见函数顶部 scrim_alpha）：进场缓慢压暗、关闭先变亮。
-            .bg(overlay.opacity(scrim_alpha))
-            // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
-            // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
-            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                cx.stop_propagation();
-            })
+            // ① 全窗纯视觉压暗层：只绘制、不接管鼠标，标题栏和内容区用同一进度同步变暗。
+            .child(div().absolute().inset_0().bg(overlay.opacity(scrim_alpha)))
+            // ② 鼠标拦截层 + 对话框容器
             .child(
-                // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。
-                // 关键：`max_h` 给整卡封顶，中段 `flex_1().min_h_0()` 才能在内容超高时
-                // **收缩并滚动**——少了 `min_h_0`，flex 子项不会缩到内容高度以下，于是卡片
-                // 撑过 max_h、底部按钮被挤出窗口（这正是「按钮没了 / 内容溢出」的根因）。
-                // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
-                v_flex()
-                    .w(px(style::dims::MODAL_W)) // E-003: 对齐 .edit-dlg 540px
-                    .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
-                    .bg(bg)
-                    .rounded(radius_lg)
-                    .shadow_lg()
+                div()
+                    .absolute()
+                    .inset_0()
+                    // 遮罩从标题栏下方起，避免把可拖动主窗口的标题栏命中区盖住。
+                    .top(px(TITLE_BAR_H))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
+                    // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
                     .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                        // gpui 的空 handler **不会**自动阻断冒泡——必须显式 stop_propagation，
-                        // 否则点「保存」的 mouse_down 会冒泡到遮罩层 → close_edit_modal 先跑、
-                        // 模态对话框连同保存按钮一起销毁，mouse_up 时按钮已不在 → on_click 永不触发。
                         cx.stop_propagation();
                     })
-                    // 头部：标题 + 来源 chip + 关闭按钮（flex-none，自然高度常驻）。
-                    // 整条头部即拖拽手柄：按下记起点 → 根层 on_mouse_move 更新 modal_offset。
-                    // 与列宽拖拽同构（见 render 末尾 modal_dragging 一段）。
                     .child(
-                        h_flex()
-                            .id("edit-modal-titlebar")
-                            .flex_shrink_0()
-                            .justify_between()
-                            .items_center()
-                            .p_4()
-                            .border_b_1()
-                            .border_color(border)
-                            .cursor_move()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                                    let (ox, oy) = this.modal_offset;
-                                    this.modal_dragging = Some((
-                                        f32::from(ev.position.x),
-                                        f32::from(ev.position.y),
-                                        ox,
-                                        oy,
-                                    ));
-                                    cx.notify();
-                                }),
-                            )
+                        // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。
+                        // 关键：`max_h` 给整卡封顶，中段 `flex_1().min_h_0()` 才能在内容超高时
+                        // **收缩并滚动**——少了 `min_h_0`，flex 子项不会缩到内容高度以下，于是卡片
+                        // 撑过 max_h、底部按钮被挤出窗口（这正是「按钮没了 / 内容溢出」的根因）。
+                        // 也不要用 `size_full()`：`h_full` 在只有 `max_h`（无定高）的父上无从解析。
+                        v_flex()
+                            .w(px(style::dims::MODAL_W)) // E-003: 对齐 .edit-dlg 540px
+                            .max_h(relative(0.84)) // E-003: 对齐 .edit-dlg max-height:84%
+                            .bg(bg)
+                            .rounded(radius_lg)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                // gpui 的空 handler **不会**自动阻断冒泡——必须显式 stop_propagation，
+                                // 否则点「保存」的 mouse_down 会冒泡到遮罩层 → close_edit_modal 先跑、
+                                // 模态对话框连同保存按钮一起销毁，mouse_up 时按钮已不在 → on_click 永不触发。
+                                cx.stop_propagation();
+                            })
+                            // 头部：标题 + 来源 chip + 关闭按钮（flex-none，自然高度常驻）。
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .justify_between()
                                     .items_center()
+                                    .p_4()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(style::font::SEC_H))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(title),
+                                            )
+                                            // E-004: 添加来源 chip
+                                            .when(!is_new, |this| {
+                                                this.child(src_chip(
+                                                    "GitHub",
+                                                    SrcChipVariant::Display,
+                                                    cx,
+                                                ))
+                                            }),
+                                    )
                                     .child(
                                         div()
-                                            .text_size(px(style::font::SEC_H))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(title),
-                                    )
-                                    // E-004: 添加来源 chip
-                                    .when(!is_new, |this| {
-                                        this.child(src_chip("GitHub", SrcChipVariant::Display, cx))
-                                    }),
+                                            .id("close-edit")
+                                            .size(px(style::dims::CONTROL_MD))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(style::radius::MD))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary))
+                                            .child(
+                                                Icon::empty()
+                                                    .path("icons/x.svg")
+                                                    .size(px(style::dims::ICON_SM)),
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.request_close_edit_modal(cx);
+                                            })),
+                                    ),
                             )
+                            // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」，
+                            // 表单内容只管自己的布局（用 `w_full`）。
+                            .child(scroll_form(
+                                style::dims::MODAL_W,
+                                self.render_edit_form(cx, Some(pill_fade)),
+                            ))
+                            // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
                             .child(
-                                div()
-                                    .id("close-edit")
-                                    .size(px(style::dims::CONTROL_MD))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(style::radius::MD))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary))
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .justify_end()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(btn("cancel-edit").label("取消").on_click(cx.listener(
+                                        |this, _ev, _window, cx| {
+                                            this.request_close_edit_modal(cx);
+                                        },
+                                    )))
                                     .child(
-                                        Icon::empty()
-                                            .path("icons/x.svg")
-                                            .size(px(style::dims::ICON_SM)),
-                                    )
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.request_close_edit_modal(cx);
-                                    })),
-                            ),
-                    )
-                    // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」，
-                    // 表单内容只管自己的布局（用 `w_full`）。
-                    .child(scroll_form(
-                        style::dims::MODAL_W,
-                        self.render_edit_form(cx, Some(pill_fade)),
-                    ))
-                    // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap_2()
-                            .p_4()
-                            .border_t_1()
-                            .border_color(border)
-                            .child(btn("cancel-edit").label("取消").on_click(cx.listener(
-                                |this, _ev, _window, cx| {
-                                    this.request_close_edit_modal(cx);
-                                },
-                            )))
-                            .child(
-                                btn("save-edit")
-                                    .primary()
-                                    .icon("icons/save.svg")
-                                    .label("保存")
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.save_edit_form(window, cx);
-                                    })),
-                            ),
-                    )
-                    // 卡片淡入/淡出 + 位移：由统一 progress 驱动（见函数顶部逐帧推进）。进出场对称、
-                    // 中途反向从眼下位置平滑续接。**不做 opacity 与遮罩压暗的重叠**——progress 同时驱动
-                    // 卡片 opacity 与遮罩 alpha，关闭时二者同步回落，卡片淡出时遮罩也在变亮，白透的恒是
-                    // 渐亮的背景，不会「白+暗=灰」（逐图元 alpha 相乘的物理本质，见 ModalAnim 注释）。
-                    .opacity(card_opacity)
-                    // 居中基准上叠加：动画位移 card_dy（纵向）+ 标题栏拖拽偏移 modal_offset。
-                    .left(px(drag_dx))
-                    .top(px(card_dy + drag_dy))
-                    .relative(),
+                                        btn("save-edit")
+                                            .primary()
+                                            .icon("icons/save.svg")
+                                            .label("保存")
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.save_edit_form(window, cx);
+                                            })),
+                                    ),
+                            )
+                            // 卡片淡入/淡出 + 位移：由统一 progress 驱动（见函数顶部逐帧推进）。进出场对称、
+                            // 中途反向从眼下位置平滑续接。**不做 opacity 与遮罩压暗的重叠**——progress 同时驱动
+                            // 卡片 opacity 与遮罩 alpha，关闭时二者同步回落，卡片淡出时遮罩也在变亮，白透的恒是
+                            // 渐亮的背景，不会「白+暗=灰」（逐图元 alpha 相乘的物理本质，见 ModalAnim 注释）。
+                            .opacity(card_opacity)
+                            .top(px(card_dy))
+                            .relative(),
+                    ),
             )
     }
 
@@ -2164,9 +2148,6 @@ impl AppView {
     ) {
         self.edit_tool_idx = tool_idx;
         self.show_edit_modal = true;
-        // 每次打开都复位拖拽偏移：卡片回到屏幕居中基准。
-        self.modal_offset = (0.0, 0.0);
-        self.modal_dragging = None;
         // 进场：目标进度设为 1。若上一次关闭动画未播完就重新打开，retarget 会从眼下 progress
         // 平滑续接到 1（不跳变）；若已完全关闭（progress=0）则从头淡入。
         self.modal_anim.retarget(1.0);
@@ -2301,7 +2282,7 @@ impl AppView {
 
         h_flex()
             .flex_shrink_0()
-            .h(px(34.))
+            .h(px(TITLE_BAR_H))
             .w_full()
             .items_center()
             .bg(bar_bg)
@@ -2374,6 +2355,22 @@ impl AppView {
                         cx,
                     )),
             )
+    }
+
+    /// gpui-component Dialog 打开时叠在所有层之上的透明标题栏拖拽条。
+    ///
+    /// 自绘编辑模态已经把“视觉压暗层”和“鼠标拦截层”拆开，不需要这层兜底；库 Dialog 的遮罩在
+    /// gpui-component 内部，当前无法在这里拆层，只能在最上方补一条 Drag 命中区恢复拖窗。
+    ///
+    /// 注意：这层只在 `window.has_active_dialog(cx)` 时挂载；自绘添加/编辑工具模态不走它。
+    fn render_dialog_titlebar_drag(&self) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(TITLE_BAR_H))
+            .window_control_area(WindowControlArea::Drag)
     }
 
     /// 左侧图标导航栏（窄竖栏：Logo 块 + 图标在上、文字在下的居中条目 + 滑动高亮）。
@@ -3559,27 +3556,6 @@ impl Render for AppView {
                     }),
                 )
             })
-            // 编辑模态标题栏拖拽中：根层接 mouse_move 更新 modal_offset、mouse_up 收尾（轨迹离开
-            // 标题栏也能接住）。仅在拖拽时挂、空闲零开销。与列宽拖拽同构。
-            .when(self.modal_dragging.is_some(), |root| {
-                root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
-                    if let Some((start_x, start_y, base_x, base_y)) = this.modal_dragging {
-                        this.modal_offset = (
-                            base_x + (f32::from(ev.position.x) - start_x),
-                            base_y + (f32::from(ev.position.y) - start_y),
-                        );
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _w, cx| {
-                        if this.modal_dragging.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
-                )
-            })
             .child(content)
             .when(self.show_edit_modal, |root| {
                 root.child(self.render_edit_modal(window, cx))
@@ -3593,5 +3569,9 @@ impl Render for AppView {
             // notification 层保留兜底（dialog 系统可能内部依赖），但不再主动 push。
             .children(Root::render_notification_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
+            // 仅库 Dialog 需要额外兜底；自绘编辑模态已经通过遮罩拆层保留标题栏原始命中区。
+            .when(window.has_active_dialog(cx), |root| {
+                root.child(self.render_dialog_titlebar_drag())
+            })
     }
 }
