@@ -843,12 +843,12 @@ impl AppView {
         // 因 progress 连续故平滑续接、不跳变。
         let p = progress.clamp(0.0, 1.0);
         let (card_opacity, card_dy, scrim_alpha, pill_fade) = if closing {
-            // 关闭：遮罩前半段(p 1→0.5)先变亮、背景先恢复；卡片滞后到 p<0.8 才明显淡出 + 下沉 8px
-            //（卡片淡出时背景已基本变亮，白卡透亮底不灰）；pill 趁卡片淡出前先融进白卡，避免黑实底晚退。
+            // 关闭：卡片滞后到 p<0.8 才明显淡出 + 下沉 8px；pill 趁卡片淡出前先融进白卡。
+            // 背景压暗**瞬间变亮**（scrim=0）——关闭是用户主动行为，压暗慢慢淡出只有延迟感，
+            // 没有信息量。卡片在亮背景上退场（macOS/iOS 做法），感觉干脆。
             let card = (p / 0.8).min(1.0);
-            let scrim = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
             let pill = ((0.8 - p) / 0.65).clamp(0.0, 1.0);
-            (card, (1.0 - p) * 8.0, scrim, pill)
+            (card, (1.0 - p) * 8.0, 0.0, pill)
         } else {
             // 打开：卡片前段(p→0.35)即淡满、6px 上浮收尾；遮罩 p>0.1 才起、缓慢压暗（背景不突兀）；
             // pill 进场保持 active 原色（不融色）。
