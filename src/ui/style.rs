@@ -366,6 +366,12 @@ pub mod motion {
         pub const NAV_PILL: Duration = Duration::from_millis(220);
         /// 列宽 grip pill 过渡（图纸 `--col-resize` .18s）。
         pub const GRIP: Duration = Duration::from_millis(180);
+        /// 段控滑块横移（自主设计：灰槽白滑块在「下载并安装/仅检查」两段间滑动；
+        /// 对齐 my.html `.seg2::before transition .25s var(--ease)`）。
+        /// 取 250ms：滑动选择指示器（segmented control / tab 指示条）业内最广采纳的基准值
+        /// （Material 选择控件 200ms、滑动指示器常用 250ms、iOS 自定义实现 0.25–0.3s）。
+        /// 比原 200ms 略慢、更显从容优雅；缓动仍走项目统一 `ease_primary`（不引入异类曲线）。
+        pub const SEG_THUMB: Duration = Duration::from_millis(250);
 
         // —— 自主设计的「存在感」转场时长（图纸无；故意比 my.html 的微过渡更长，让动作看得见）——
         /// 应用启动整体内容入场（淡入 + 上浮）。

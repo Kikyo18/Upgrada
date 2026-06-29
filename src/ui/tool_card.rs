@@ -24,7 +24,7 @@
 //! 需要根据下方空间切换 .popover.up，gpui-component 可能不支持
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -58,6 +58,67 @@ fn panel_level(p: CardPanel) -> u8 {
         CardPanel::Main => 0,
         CardPanel::Versions | CardPanel::Notes => 1,
         CardPanel::Edit => 2,
+    }
+}
+
+/// 段控（下载并安装 / 仅检查）白滑块的逐帧动画状态。
+///
+/// **为何逐帧而非 `with_animation`**：与列宽 grip pill 同理（见 `tool_table::GripAnim`）——
+/// 弹卡面板切换会重挂载 `render_main` 整棵元素树，`with_animation` 的进度绑在元素挂载
+/// 生命周期上、重挂即从头重播，会让滑块在面板横滑时莫名闪一下。逐帧驱动把进度存在卡片
+/// 状态里、渲染时按 `Instant` 闭式算出，重挂载不打断、不重播。
+///
+/// `progress` 是滑块当前归一化横向位置：0=贴左（「下载并安装」激活，`mode_check=false`），
+/// 1=贴右（「仅检查」激活，`mode_check=true`）。两段等宽，故位置即 `progress`。中途反向时
+/// `retarget` 快照当前 `progress` 作新起点，从「眼下可见位置」平滑续接、不回跳。
+#[derive(Clone, Copy)]
+struct SegThumb {
+    progress: f32,
+    /// 本段过渡的起点进度。`retarget` 改向时快照当前 `progress` 写入。
+    from: f32,
+    target: f32,
+    /// 本段过渡的起始时刻。`retarget` 改向时重置为此刻。
+    start: Instant,
+}
+
+impl SegThumb {
+    const DURATION: Duration = style::motion::dur::SEG_THUMB;
+
+    /// 按初始 `mode_check` 定初值（无过渡在跑）：贴左或贴右。
+    fn new(mode_check: bool) -> Self {
+        let p = if mode_check { 1.0 } else { 0.0 };
+        Self {
+            progress: p,
+            from: p,
+            target: p,
+            start: Instant::now(),
+        }
+    }
+
+    /// 改向：把当前显示进度快照为新起点、设新目标、以此刻为过渡起点。目标未变则不打断，
+    /// 让原过渡走完（与 `GripAnim::retarget` 同手法）。
+    fn retarget(&mut self, target: f32) {
+        if self.target == target {
+            return;
+        }
+        self.from = self.progress;
+        self.target = target;
+        self.start = Instant::now();
+    }
+
+    /// 是否还需要继续推进（progress 没追上 target）。
+    fn active(&self) -> bool {
+        (self.progress - self.target).abs() > 0.001
+    }
+
+    /// 按已逝时间闭式插值：`from → target` 经减速曲线 `ease_primary_value`，与 CSS
+    /// `transition` 等价、与帧率无关。到 duration 即钉在 target。
+    fn step(&self) -> f32 {
+        if !self.active() {
+            return self.target;
+        }
+        let t = (self.start.elapsed().as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
+        self.from + (self.target - self.from) * style::motion::ease_primary_value(t)
     }
 }
 
@@ -178,6 +239,8 @@ pub struct ToolCard {
     panel_morph: bool,
     /// 各面板内容自然高度（canvas 测量回写），高度形变从旧面板高过渡到新面板高。
     panel_heights: HashMap<CardPanel, f32>,
+    /// 段控白滑块的逐帧动画状态（`mode_check` 切换时驱动横移）。
+    seg_thumb: SegThumb,
 }
 
 impl HelpHintHost for ToolCard {
@@ -224,6 +287,7 @@ impl ToolCard {
             tool,
             panel: CardPanel::Main,
             mode_check: false,
+            seg_thumb: SegThumb::new(false),
             backup: false,
             beta: false,
             target_tag: None,
@@ -437,34 +501,45 @@ impl ToolCard {
 
         // `.pseg`：段控（下载并安装 / 仅检查）+ ? 提示。贴边 padding 11/13/12、内 `.seg-row`
         // 是 seg2(flex_1) + qmark 并排（spec gap:8px）。
-        // P-004: 灰槽白底激活块——激活段 background 实底 + shadow_sm + foreground 文字，
-        // 未激活段透明 + muted 文字；整体 12px。用 div 自绘以贴合 .seg2 视觉。
+        // P-004 落地：灰槽 + **白滑块横移**——白块绝对定位，按 `seg_thumb.progress`（0=贴左
+        // 「下载并安装」，1=贴右「仅检查」）在两段间滑动；两段文字色随进度在 muted⇄foreground
+        // 间同步淡变（`lerp_rgb`）。进度由 `render` 逐帧驱动（见 `SegThumb`），非 `with_animation`。
+        //
+        // **几何**：外层 track 留 3px padding；内层 `inner` 不留 padding（relative 定位基准明确），
+        // 白块 `left = progress·50%`、`w = 50%` 正好覆盖一段；两段按钮 flex_1 等分内层，故
+        // progress=0/1 时白块严丝合缝盖住对应段。白块作 inner 首个子元素（先绘），文字按钮后绘
+        // 叠其上（gpui 按文档序绘制）。
+        let progress = self.seg_thumb.progress;
+        // 段按钮：透明底、仅图标+文字；`t`=该段激活度（0=未激活 muted，1=激活 foreground），
+        // 颜色随进度淡变。字重按已选目标 `active` 即时定（避免随进度在 medium/normal 间抖动）。
         let seg_button = |id: &'static str,
                           label: &'static str,
                           icon: &'static str,
+                          t: f32,
                           active: bool,
                           check: bool| {
+            let color = style::lerp_rgb(muted, foreground, t.clamp(0.0, 1.0));
             h_flex()
                 .id(id)
+                .relative()
                 .flex_1()
-                .h(px(style::dims::CONTROL_SM))
+                .h_full()
                 .gap(px(5.))
                 .items_center()
                 .justify_center()
-                .rounded(px(style::radius::SM))
                 .cursor_pointer()
                 .text_size(px(style::font::PX_12_5))
-                .when(active, |s| {
-                    s.bg(background)
-                        .text_color(foreground)
-                        .font_weight(FontWeight::MEDIUM)
-                        .shadow_sm()
-                })
-                .when(!active, |s| s.text_color(muted))
+                .text_color(color)
+                .when(active, |s| s.font_weight(FontWeight::MEDIUM))
                 .child(Icon::empty().path(icon).size(px(style::dims::ICON_XS)))
                 .child(label)
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.mode_check = check;
+                    // 从眼下可见位置平滑滑向目标段。只设目标 + notify：触发重渲染后由 `render`
+                    // 在 paint 阶段请求动画帧逐帧推进（与列宽 grip 同手法）。**不可**在此直接
+                    // `window.request_animation_frame()`——该方法只能在 request_layout/prepaint/paint
+                    // 期间调用，在事件监听器里调会 panic（STATUS_STACK_BUFFER_OVERRUN）。
+                    this.seg_thumb.retarget(if check { 1.0 } else { 0.0 });
                     cx.notify();
                 }))
         };
@@ -476,26 +551,43 @@ impl ToolCard {
             .gap(px(8.))
             .items_center()
             .child(
-                h_flex()
-                    .flex_1()
-                    .gap(px(3.))
-                    .p(px(3.))
-                    .rounded_md()
-                    .bg(secondary)
-                    .child(seg_button(
-                        "mode-install",
-                        "下载并安装",
-                        "icons/down.svg",
-                        !mode_check,
-                        false,
-                    ))
-                    .child(seg_button(
-                        "mode-check",
-                        "仅检查",
-                        "icons/refresh.svg",
-                        mode_check,
-                        true,
-                    )),
+                // track：灰槽 + 3px padding（对齐 .seg2{padding:3px}）。
+                div().flex_1().p(px(3.)).rounded_md().bg(secondary).child(
+                    // inner：无 padding 的 relative 行，作白块绝对定位与两段等分的基准。
+                    h_flex()
+                        .relative()
+                        .w_full()
+                        .h(px(style::dims::CONTROL_SM))
+                        // 白滑块：绝对定位，宽半个内层、按 progress 横移；圆角 + 轻阴影对齐
+                        // my.html `.seg2 button.on`。
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(progress * 0.5))
+                                .w(relative(0.5))
+                                .rounded(px(style::radius::SM))
+                                .bg(background)
+                                .shadow_sm(),
+                        )
+                        .child(seg_button(
+                            "mode-install",
+                            "下载并安装",
+                            "icons/down.svg",
+                            1.0 - progress,
+                            !mode_check,
+                            false,
+                        ))
+                        .child(seg_button(
+                            "mode-check",
+                            "仅检查",
+                            "icons/refresh.svg",
+                            progress,
+                            mode_check,
+                            true,
+                        )),
+                ),
             )
             .child(help_hint(
                 self,
@@ -1255,6 +1347,18 @@ impl Render for ToolCard {
             )
         {
             self.ensure_releases(cx);
+        }
+
+        // 段控白滑块逐帧推进：把进度更新到本帧位置；若仍在过渡则请求下一帧。
+        // 与列宽 grip 同手法（闭式插值、不依赖 with_animation）。段控只在主面板可见
+        // （含切走时主面板作 outgoing 横滑出），故仅当主面板在屏才请求动画帧——否则用户
+        // 在 200ms 窗口内切到版本/日志面板时，滑块过渡会徒劳地驱动那些面板每帧重绘。
+        // 进度仍照常推进（闭式插值与帧无关，切回主面板时位置自然正确）。
+        self.seg_thumb.progress = self.seg_thumb.step();
+        let main_on_screen =
+            self.panel == CardPanel::Main || self.prev_panel == Some(CardPanel::Main);
+        if self.seg_thumb.active() && main_on_screen {
+            window.request_animation_frame();
         }
 
         // 面板主体：动画期间走「双面板并排横移 + 高度形变」，否则静态单面板。
