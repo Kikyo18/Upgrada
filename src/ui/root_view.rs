@@ -10,7 +10,6 @@ use gpui_component::{
     dialog::DialogButtonProps,
     h_flex,
     input::{Input, InputState},
-    link::Link,
     notification::Notification,
     scroll::ScrollableElement,
     select::{Select, SelectState},
@@ -88,7 +87,10 @@ const TITLE_BAR_H: f32 = 34.;
 /// 无 `AnimationElement` 这层污染子树 id，滚动状态自然不丢；进场/出场/中途反向统一为「改 target」，
 /// 不再靠 id hack，也不再需要 seq 或卸载定时器（progress 落到 0 即真正卸载）。
 ///
-/// `progress`：0 = 完全关闭（不可见），1 = 完全打开。渲染据它算 opacity/top/scrim。
+/// 从完全关闭打开时额外保留一个不可见预热帧：Input / 图标 / 滚动壳等子组件会先完成一次布局、
+/// prepaint 与文本 shaping，下一帧再启动可见入场。这样进场首帧就是稳定布局，不暴露组件首帧跳变。
+///
+/// `progress`：0 = 完全关闭（不可见），1 = 完全打开。渲染据它算 top（进场）/ opacity（退场）/ scrim。
 #[derive(Clone, Copy)]
 struct ModalAnim {
     progress: f32,
@@ -97,10 +99,15 @@ struct ModalAnim {
     target: f32,
     /// 本段过渡的起始时刻。`retarget` 改向时重置为此刻。
     start: Instant,
+    /// 从完全关闭状态打开时，先把完整子树以 progress=0 渲染一帧，下一帧再真正计时进场。
+    enter_warmup_pending: bool,
 }
 
 impl ModalAnim {
-    const DURATION: Duration = style::motion::dur::MODAL_FADE;
+    /// 进场时长 + 曲线（target=1）：减速滑入，承载整卡刚体上移就位。
+    const ENTER_DURATION: Duration = style::motion::dur::MODAL_ENTER;
+    /// 退场时长 + 曲线（target=0）：保持原 440ms 减速曲线，不动。
+    const EXIT_DURATION: Duration = style::motion::dur::MODAL_FADE;
 
     /// 空闲初值：完全关闭、无过渡在跑。
     fn idle() -> Self {
@@ -109,6 +116,7 @@ impl ModalAnim {
             from: 0.,
             target: 0.,
             start: Instant::now(),
+            enter_warmup_pending: false,
         }
     }
 
@@ -119,21 +127,130 @@ impl ModalAnim {
         }
         self.from = self.progress;
         self.target = target;
+        self.enter_warmup_pending = target > self.from && self.progress <= 0.001;
         self.start = Instant::now();
     }
 
     /// 是否还需要继续推进（progress 没追上 target）。
     fn active(&self) -> bool {
-        (self.progress - self.target).abs() > 0.001
+        self.enter_warmup_pending || (self.progress - self.target).abs() > 0.001
     }
 
-    /// 按已逝时间闭式插值：`from → target` 经减速曲线 `ease_primary_value`，与帧率无关。
-    fn step(&self) -> f32 {
+    /// 按已逝时间闭式插值：`from → target`，与帧率无关。
+    ///
+    /// **进退场分流**：
+    /// - 从 0 打开时先预热一帧，避免可见入场期间暴露子组件首帧布局 / 文本 shaping 的细小跳变。
+    /// - 进场 (target=1) 用 `ENTER_DURATION` + M3 Emphasized `ease_emphasized_value` 慢起步曲线。
+    ///   进场已不做整卡 opacity 淡入（见 `modal_visual`：gpui 逐图元相乘的 opacity 会让内部不同
+    ///   底色块分层浮现），缓动只作用在整卡上滑位移上 —— 慢起步让卡从下方从容滑入、末段平稳就位。
+    /// - 退场 (target=0) 保持 `EXIT_DURATION`(440ms) + `ease_primary`，原观感不动。
+    fn step(&mut self) -> f32 {
+        if self.enter_warmup_pending {
+            self.enter_warmup_pending = false;
+            self.from = self.progress;
+            self.start = Instant::now();
+            return self.progress;
+        }
         if !self.active() {
             return self.target;
         }
-        let t = (self.start.elapsed().as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
-        self.from + (self.target - self.from) * style::motion::ease_primary_value(t)
+        let enter = self.target > self.from;
+        let dur = if enter {
+            Self::ENTER_DURATION
+        } else {
+            Self::EXIT_DURATION
+        };
+        let t = (self.start.elapsed().as_secs_f32() / dur.as_secs_f32()).min(1.0);
+        let e = if enter {
+            style::motion::ease_emphasized_value(t)
+        } else {
+            style::motion::ease_primary_value(t)
+        };
+        self.from + (self.target - self.from) * e
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ModalVisual {
+    card_opacity: f32,
+    card_dy: f32,
+    scrim_alpha: f32,
+}
+
+fn modal_visual(progress: f32, closing: bool) -> ModalVisual {
+    let p = progress.clamp(0.0, 1.0);
+    if closing {
+        // 关闭：整张卡作为一个完整对象淡出，避免表面/内容/材质拆成多段退场。
+        ModalVisual {
+            card_opacity: (p / 0.8).min(1.0),
+            card_dy: (1.0 - p) * 8.0,
+            scrim_alpha: ((p - 0.5) / 0.5).clamp(0.0, 1.0),
+        }
+    } else {
+        // 打开：**整卡不做渐进 opacity**。gpui 0.2.2 没有「离屏分组合成」——`.opacity(a)` 是把
+        // element_opacity 沿树逐层相乘、每块背景 quad / 每段文字 / 每个 SVG 各自乘 a 再分别叠加
+        // （见 window.rs `with_element_opacity` / `paint_quad`）。于是给「内部有不同底色块」的卡做
+        // 整体淡入时，深色 pill / 灰块 / 白面板各自相对其背景在 sRGB gamma 空间里以不同进度达到最终
+        // 对比，肉眼读成「各色块分层浮现」（与退场版同根因，见记忆 `gamma-alpha-fade-lag.md`）。
+        // 调曲线/时长治不了，必须不让整卡走 opacity。
+        //
+        // 故进场存在感全部交给：①遮罩淡入；②整卡从下方 `MODAL_ENTER`(24px) 上滑就位
+        // （这正是居中模态 `offset::MODAL_ENTER` 注释早写明、却没落到本编辑模态的做法）。卡片本身越过
+        // 预热帧后即恒不透明 → 所有色块从第一可见帧起就是最终色、共享同一位移时序，整卡作为一个刚体浮入。
+        //
+        // 预热帧（progress 恰为 0）仍需隐身：原靠 `card_opacity=0`，现进场恒 1.0，故在 p≈0 时显式归零，
+        // 让那一帧（子组件首次布局 / 文本 shaping）不可见，第一真实帧 p>0 起即整卡现身、只剩上滑收尾。
+        ModalVisual {
+            card_opacity: if p <= 0.001 { 0.0 } else { 1.0 },
+            card_dy: (1.0 - p) * style::motion::offset::MODAL_ENTER,
+            scrim_alpha: ((p - 0.1) / 0.9).clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModalAnim, modal_visual};
+
+    #[test]
+    fn modal_enter_uses_invisible_warmup_frame() {
+        let mut anim = ModalAnim::idle();
+
+        anim.retarget(1.0);
+
+        assert!(anim.enter_warmup_pending);
+        assert_eq!(anim.step(), 0.0);
+        assert!(!anim.enter_warmup_pending);
+        assert!(anim.active());
+    }
+
+    #[test]
+    fn modal_reopen_mid_transition_skips_warmup() {
+        let mut anim = ModalAnim::idle();
+        anim.progress = 0.4;
+        anim.from = 1.0;
+        anim.target = 0.0;
+
+        anim.retarget(1.0);
+
+        assert!(!anim.enter_warmup_pending);
+        assert!(anim.active());
+    }
+
+    #[test]
+    fn modal_open_keeps_card_as_single_visual_unit() {
+        // 进场不再对整卡做渐进 opacity（gpui 逐图元相乘会让内部色块分层浮现）：
+        // 预热帧（p≈0）隐身，此后任何可见帧整卡恒不透明，存在感只由上滑位移承载。
+        let warmup = modal_visual(0.0, false);
+        let early = modal_visual(0.2, false);
+        let stable = modal_visual(0.5, false);
+
+        assert_eq!(warmup.card_opacity, 0.0, "预热帧应隐身");
+        assert_eq!(early.card_opacity, 1.0, "首个可见帧起整卡即不透明（刚体浮入）");
+        assert_eq!(stable.card_opacity, 1.0);
+        // 位移仍随进度收敛：越靠后越接近就位（dy→0）。
+        assert!(early.card_dy > stable.card_dy);
+        assert!(stable.card_dy > modal_visual(1.0, false).card_dy);
     }
 }
 
@@ -796,7 +913,8 @@ impl AppView {
     /// **逐帧驱动**（见 `ModalAnim`）：每次渲染先推进 `modal_anim` 一帧，据 `progress` 算
     /// opacity/top/scrim 作为普通样式直接应用——不再用 `with_animation`，元素树结构全程稳定，
     /// 故子树里 `overflow_y_scrollbar` 的滚动状态不会因 id 变动而丢失（治「关闭闪回顶部」）。
-    /// 仍在过渡中则请求下一帧；progress 落到 0（关闭到底）则真正卸载。
+    /// 从完全关闭打开时，第一帧保持 progress=0 只做不可见预热；仍在过渡中则请求下一帧；
+    /// progress 落到 0（关闭到底）则真正卸载。
     fn render_edit_modal(
         &mut self,
         window: &mut Window,
@@ -810,8 +928,8 @@ impl AppView {
         };
 
         // 推进动画一帧：用推进后的 progress 渲染本帧。
-        self.modal_anim.progress = self.modal_anim.step();
-        let progress = self.modal_anim.progress;
+        let progress = self.modal_anim.step();
+        self.modal_anim.progress = progress;
         // 关闭 = 目标为 0；用于错峰映射的方向判定与「到底卸载」。
         let closing = self.modal_anim.target == 0.0;
         if self.modal_anim.active() {
@@ -838,24 +956,9 @@ impl AppView {
         let radius_lg = theme.radius_lg;
         let overlay = theme.overlay;
 
-        // 由统一 progress（0=关闭 1=打开，step 已含 ease_primary）算卡片 opacity/位移、遮罩压暗、
-        // pill 融色。打开时 p:0→1、关闭时 p:1→0；两向各自错峰（保留方案 E 调好的观感），中途反向
-        // 因 progress 连续故平滑续接、不跳变。
-        let p = progress.clamp(0.0, 1.0);
-        let (card_opacity, card_dy, scrim_alpha, pill_fade) = if closing {
-            // 关闭：卡片滞后到 p<0.8 才明显淡出 + 下沉 8px；pill 趁卡片淡出前先融进白卡。
-            // 背景压暗**瞬间变亮**（scrim=0）——关闭是用户主动行为，压暗慢慢淡出只有延迟感，
-            // 没有信息量。卡片在亮背景上退场（macOS/iOS 做法），感觉干脆。
-            let card = (p / 0.8).min(1.0);
-            let pill = ((0.8 - p) / 0.65).clamp(0.0, 1.0);
-            (card, (1.0 - p) * 8.0, 0.0, pill)
-        } else {
-            // 打开：卡片前段(p→0.35)即淡满、6px 上浮收尾；遮罩 p>0.1 才起、缓慢压暗（背景不突兀）；
-            // pill 进场保持 active 原色（不融色）。
-            let card = (p / 0.35).min(1.0);
-            let scrim = ((p - 0.1) / 0.9).clamp(0.0, 1.0);
-            (card, (1.0 - p) * 6.0, scrim, 0.0_f32)
-        };
+        // 由统一 progress（0=关闭 1=打开，step 已含方向对应的缓动曲线）派生视觉态。
+        // 对齐 design/my.html：编辑面板作为一张完整卡片入场，内部控件不再拆分时序。
+        let visual = modal_visual(progress, closing);
 
         // 外壳只负责承载两层：①全窗纯视觉压暗层；②从标题栏下方开始的鼠标拦截层。
         // 视觉层没有任何交互 API，不插入 hitbox；拦截层避开标题栏，让标题栏拖窗命中路径保持原样。
@@ -863,7 +966,12 @@ impl AppView {
             .absolute()
             .inset_0()
             // ① 全窗纯视觉压暗层：只绘制、不接管鼠标，标题栏和内容区用同一进度同步变暗。
-            .child(div().absolute().inset_0().bg(overlay.opacity(scrim_alpha)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(overlay.opacity(visual.scrim_alpha)),
+            )
             // ② 鼠标拦截层 + 对话框容器
             .child(
                 div()
@@ -947,10 +1055,7 @@ impl AppView {
                             )
                             // 滚动体：表单内容。`scroll_form` 统一负责「滚动 + 确定宽度基准」，
                             // 表单内容只管自己的布局（用 `w_full`）。
-                            .child(scroll_form(
-                                style::dims::MODAL_W,
-                                self.render_edit_form(cx, Some(pill_fade)),
-                            ))
+                            .child(scroll_form(style::dims::MODAL_W, self.render_edit_form(cx)))
                             // 底部：取消 / 保存按钮（flex-none，始终贴卡底可见）。
                             .child(
                                 h_flex()
@@ -975,22 +1080,15 @@ impl AppView {
                                             })),
                                     ),
                             )
-                            // 卡片淡入/淡出 + 位移：由统一 progress 驱动（见函数顶部逐帧推进）。进出场对称、
-                            // 中途反向从眼下位置平滑续接。**不做 opacity 与遮罩压暗的重叠**——progress 同时驱动
-                            // 卡片 opacity 与遮罩 alpha，关闭时二者同步回落，卡片淡出时遮罩也在变亮，白透的恒是
-                            // 渐亮的背景，不会「白+暗=灰」（逐图元 alpha 相乘的物理本质，见 ModalAnim 注释）。
-                            .opacity(card_opacity)
-                            .top(px(card_dy))
+                            .opacity(visual.card_opacity)
+                            .top(px(visual.card_dy))
                             .relative(),
                     ),
             )
     }
 
     /// 渲染编辑表单内容。
-    ///
-    /// `pill_fade`：透传给 `render_source_segment` 的 GitHub pill 退场融色进度（0=原色，1=已融进
-    /// 白卡）。来自 `render_edit_modal` 按 progress 算出的 `pill_fade`（仅关闭时 >0）。
-    fn render_edit_form(&self, cx: &mut Context<Self>, pill_fade: Option<f32>) -> impl IntoElement {
+    fn render_edit_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tool = self
             .edit_tool_idx
             .and_then(|idx| self.config.tools.get(idx));
@@ -1016,7 +1114,7 @@ impl AppView {
             // 探测结果回显
             .child(self.render_probe_box(tool, cx))
             // 更新源段控
-            .child(self.render_source_segment(cx, pill_fade))
+            .child(self.render_source_segment(cx))
             // 仓库URL
             .child(self.render_repo_url_field(cx))
             // 高级折叠区：资源匹配
@@ -1581,17 +1679,7 @@ impl AppView {
     }
 
     /// 渲染更新源段控。
-    ///
-    /// `pill_fade`：GitHub（active）pill 的退场融色进度（0=primary 原色，1=已完全融进白卡的非
-    /// active 态色）。退场时把它的三色在 RGB 空间插值到「非 active 态」，根治黑色实底 pill 在
-    /// 逐图元 alpha 下视觉残留晚退的问题（见 `ModalAnim` 注释）。融色进度由 `render_edit_modal`
-    /// 按统一 progress 算出（仅关闭时 >0），不再自带 `with_animation`——避免独立 animation 元素
-    /// 污染子树 id。`None`（如设置页角标段控复用本函数时）则不叠（等价 fade=0）。
-    fn render_source_segment(
-        &self,
-        cx: &mut Context<Self>,
-        pill_fade: Option<f32>,
-    ) -> impl IntoElement {
+    fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
 
         // E-017: 5 个源 pill。**与设置页角标段控 `badge_seg` 是 my.html 同一个 `.esrc` 类**
@@ -1608,27 +1696,6 @@ impl AppView {
             },
             cx,
         );
-
-        // 退场融色：按 `pill_fade` 把 active pill 的三色（primary 底/边 + primary_foreground 字）
-        // 在 RGB 空间插值到「非 active 态」三色（background 底 + border 边 + muted_foreground 字），
-        // 让黑 pill 趁卡片尚未显著淡出就先融进白卡、与相邻「即将」pill 同化，对比归零——后续整卡
-        // 统一降 opacity 时它已无对比、与白底同步消失，不再「晚退」。fade=0（进场或 None）时保持
-        // active 原色。直接套用插值色、无 `with_animation`：progress 已是平滑值，每帧渲染即得。
-        let github = match pill_fade {
-            Some(fade) if fade > 0.0 => {
-                let fade = fade.clamp(0.0, 1.0);
-                github
-                    .bg(style::lerp_rgb(theme.primary, theme.background, fade))
-                    .border_color(style::lerp_rgb(theme.primary, theme.border, fade))
-                    .text_color(style::lerp_rgb(
-                        theme.primary_foreground,
-                        theme.muted_foreground,
-                        fade,
-                    ))
-                    .into_any_element()
-            }
-            _ => github.into_any_element(),
-        };
 
         v_flex()
             .gap_1()
@@ -2845,6 +2912,7 @@ impl AppView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
+        let info = theme.info;
         // 平台信息（首次缺失已自动探测；此处展示 + 提供重新探测）。
         let p = self.config.platform.clone();
         let platform_rows = {
@@ -2908,8 +2976,12 @@ impl AppView {
                     ))
                     .child(platform_rows)
                     .child(
-                        div().mt(px(12.)).child(
+                        // 外壳用 h_flex（flex 容器）而非 div（Display::Block）：block
+                        // 会把无显式宽度的按钮横向撑满父宽，flex 下 btn 的 flex_shrink_0
+                        // 才生效、收缩到内容宽度。见记忆 gpui-block-cell-stretches-child。
+                        h_flex().mt(px(12.)).child(
                             btn("redetect-platform")
+                                .sm()
                                 .icon("icons/rotate.svg")
                                 .label("重新探测")
                                 .on_click(
@@ -2931,9 +3003,23 @@ impl AppView {
                             .child(DescriptionItem::new("版本").value(env!("CARGO_PKG_VERSION")))
                             .child(
                                 DescriptionItem::new("仓库").value(
-                                    Link::new("repo-link")
-                                        .href("https://github.com/yourusername/aForager")
+                                    // my.html `.dl .di .dd a`：info 色、无下划线、
+                                    // 前置外链图标 + 文字，gap 5px，可点击打开仓库。
+                                    h_flex()
+                                        .id("repo-link")
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_color(info)
+                                        .child(
+                                            Icon::empty()
+                                                .path("icons/ext.svg")
+                                                .size(px(style::dims::ICON_XS)),
+                                        )
                                         .child("GitHub")
+                                        .on_click(|_ev, _window, cx| {
+                                            cx.open_url("https://github.com/yourusername/aForager");
+                                        })
                                         .into_any_element(),
                                 ),
                             )

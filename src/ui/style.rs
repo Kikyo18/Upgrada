@@ -382,11 +382,11 @@ pub mod motion {
         pub const ROW: Duration = Duration::from_millis(380);
         /// 表格行错落入场的逐行延迟步进（第 i 行延迟 i×STAGGER 起播）。
         pub const STAGGER: Duration = Duration::from_millis(45);
-        /// 居中模态对话框进场（遮罩淡入 + 卡片上滑就位，模拟「淡入缩放」就位感；稳重不跳脱）。
-        /// 240ms：纯减速曲线、配合可见的上滑位移，进场看得清又不拖沓。
-        pub const MODAL_ENTER: Duration = Duration::from_millis(240);
-        /// 编辑/添加模态「柔和淡入 + 错峰」进场（方案 E）：卡片趁背景亮时淡入、遮罩后压暗。
-        /// 440ms：明显放慢，让柔和淡入充分铺展、登场从容；错峰比例不变。
+        /// 编辑/添加模态**进场**时长（配 `offset::MODAL_ENTER` 的上滑位移）。进场不做整卡 opacity
+        /// 淡入（gpui 无离屏分组合成，淡入会让内部不同底色的色块各自分层浮现，见 root_view
+        /// `modal_visual` 注释），改为整卡刚体「上滑就位 + 遮罩淡入」，故时长定在利落的滑入区间。
+        pub const MODAL_ENTER: Duration = Duration::from_millis(380);
+        /// 编辑/添加模态**退场**时长：整卡 opacity 淡出 + 轻微下沉，减速曲线收尾。
         pub const MODAL_FADE: Duration = Duration::from_millis(440);
     }
 
@@ -400,8 +400,6 @@ pub mod motion {
         pub const CTX_MENU: f32 = 4.;
         /// exe / set 下拉进场上移（自主设计：纯滑入，从上方 10px 收敛）。
         pub const DROPDOWN: f32 = 10.;
-        /// 编辑模态对话框进场上移（`.edit-dlg` translateY(-6px)）。
-        pub const MODAL: f32 = 6.;
         /// ⋯ 弹卡本体进场上移（`.popover` translateY(-6px)）。
         pub const POPOVER: f32 = 6.;
         /// `?` 气泡进场下移收敛（`.qtip` translateY(3px)→0）。
@@ -416,9 +414,10 @@ pub mod motion {
         pub const PAGE: f32 = 28.;
         /// 表格行错落入场：每行从下方 14px 浮到位。
         pub const ROW: f32 = 14.;
-        /// 居中模态对话框进场：从下方 24px 上滑就位，配合遮罩淡入，读作「淡入 + 上滑就位」。
-        /// 替代 gpui 无法实现的元素级 scale 缩放——卡片不能做 opacity（白卡透暗遮罩会「亮变暗」），
-        /// 故靠可见的上滑位移承载存在感（8px 太小看不出，24px 清晰但不跳脱）。
+        /// 编辑/添加模态进场：整卡从下方 24px 上滑就位，配合遮罩淡入，读作「淡入 + 上滑就位」。
+        /// 整卡不做 opacity 淡入——gpui 无离屏分组合成，淡入会让内部不同底色的色块各自分层浮现
+        /// （见 root_view `modal_visual` 注释）；存在感全靠这段可见位移承载（8px 太小看不出，
+        /// 24px 清晰但不跳脱）。配 `dur::MODAL_ENTER`。
         pub const MODAL_ENTER: f32 = 24.;
     }
 
@@ -446,6 +445,15 @@ pub mod motion {
     /// 避免 `ease_primary()(t)` 每帧构造闭包。`with_easing` 调用点仍用 `ease_primary()`。
     pub fn ease_primary_value(t: f32) -> f32 {
         sample_bezier(0.22, 0.61, 0.36, 1.0, t)
+    }
+
+    /// Material 3「Emphasized」曲线 = `cubic-bezier(0.2, 0, 0, 1)`（M3 Emphasized 的 CSS/iOS
+    /// fallback 值，见 m3.material.io easing-and-duration tokens-specs）。
+    ///
+    /// S 形曲线：**慢起步**、末段软着陆——用于「始末都在屏内」的进场（如模态卡片浮现）。
+    /// 逐帧管线专用；具体 opacity/位移节奏由调用方从统一 progress 再映射。
+    pub fn ease_emphasized_value(t: f32) -> f32 {
+        sample_bezier(0.2, 0.0, 0.0, 1.0, t)
     }
 
     /// 「弹性回弹」缓动 —— 进度在接近终点时**轻微越过 1 再回落**（overshoot），
