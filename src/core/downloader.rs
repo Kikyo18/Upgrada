@@ -177,7 +177,10 @@ fn download_range(
         written += n as u64;
         // 聚合进度：fetch_add 返回旧值，+n 得本次累计后的全局已下字节。
         let now = received.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-        let _ = tx.try_send(Progress { received: now, total });
+        let _ = tx.try_send(Progress {
+            received: now,
+            total,
+        });
     }
 
     // 校验本段实收字节数 == 请求区间长度。RFC 7233 允许服务器对 Range 返回比请求更小的

@@ -935,10 +935,7 @@ impl ToolCard {
                         .into_any_element()
                 } else {
                     // 最新稳定 tag：在此**借用**算出（生命周期随 all），传 `&str` 给 ver_row，不 clone。
-                    let latest_stable = all
-                        .iter()
-                        .find(|r| !r.prerelease)
-                        .map(|r| r.tag.as_str());
+                    let latest_stable = all.iter().find(|r| !r.prerelease).map(|r| r.tag.as_str());
                     // 行间无 gap——间距靠每行 py(9) + border_b 承担（对齐 my.html `.vrow`）。
                     let mut list = v_flex().id("vlist").max_h(px(SCROLL_MAX_H));
                     for (ix, r) in shown.into_iter().enumerate() {
