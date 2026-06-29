@@ -2078,6 +2078,13 @@ async fn run_update(
         }
     }
     if let Err(e) = dl.await {
+        // 清理残留临时文件：分段路径会 set_len(total) 预分配全尺寸文件，彻底失败时
+        // 若不删会在磁盘留一个完整大小的废文件（Minor-1）。
+        let _ = smol::unblock({
+            let tmp = tmp.clone();
+            move || std::fs::remove_file(&tmp)
+        })
+        .await;
         set_status(
             &this,
             cx,

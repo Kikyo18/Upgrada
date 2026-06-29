@@ -4,15 +4,15 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::core::models::{AssetInfo, ReleaseInfo};
 
-const USER_AGENT: &str = concat!("aForager/", env!("CARGO_PKG_VERSION"));
 // GitHub REST API 日期版本；升级前需核对官方 breaking changes。
 const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// 获取 `owner/repo` 的最新 release（不含预发布/草稿）。
 pub fn fetch_latest_release(owner: &str, repo: &str) -> Result<ReleaseInfo> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let mut resp = ureq::get(&url)
-        .header("User-Agent", USER_AGENT)
+    // 走共享 Agent（连接池复用，UA 已设进配置）。
+    let mut resp = crate::core::http::agent()
+        .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
@@ -40,8 +40,9 @@ pub fn fetch_latest_release(owner: &str, repo: &str) -> Result<ReleaseInfo> {
 /// 供「选择版本 / 更新日志 / 含测试版」用；调用方按 `prerelease` 自行过滤。
 pub fn list_releases(owner: &str, repo: &str) -> Result<Vec<ReleaseInfo>> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases");
-    let mut resp = ureq::get(&url)
-        .header("User-Agent", USER_AGENT)
+    // 走共享 Agent（连接池复用，UA 已设进配置）。
+    let mut resp = crate::core::http::agent()
+        .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
