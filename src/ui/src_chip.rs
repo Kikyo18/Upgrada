@@ -46,6 +46,10 @@ pub enum SrcChipVariant {
         soon: bool,
         /// 前导图标 SVG 路径（`icons/box.svg` 等）；`None` 则不画（如「手动」）。
         icon: Option<&'static str>,
+        /// **入场上色进度** 0..1：1=本色；<1 时把 pill 的底色/描边/文字 `lerp_rgb` 向卡背景色融
+        /// （`active` 态的近黑 primary 底正是模态进场「分层浮现」的主角，融色令其随整卡同步淡入而不抢跑）。
+        /// 非模态调用（表格/卡头的 `Display` 变体）不涉及，恒传 1.0 即原样。
+        fill: f32,
     },
 }
 
@@ -66,9 +70,12 @@ pub fn src_chip(label: impl Into<SharedString>, variant: SrcChipVariant, cx: &Ap
         SrcChipVariant::Display => {
             display_chip(label, theme.border, theme.secondary, theme.muted_foreground)
         }
-        SrcChipVariant::Selector { active, soon, icon } => {
-            selector_pill(label, active, soon, icon, cx)
-        }
+        SrcChipVariant::Selector {
+            active,
+            soon,
+            icon,
+            fill,
+        } => selector_pill(label, active, soon, icon, fill, cx),
     }
 }
 
@@ -89,11 +96,16 @@ fn display_chip(label: SharedString, border: Hsla, bg: Hsla, fg: Hsla) -> Div {
 }
 
 /// `.esrc button`：带可选图标、active/soon 多态的源选择 pill。
+///
+/// `fill` 是「色块上色进度」0..1（编辑模态进出场动画用）：所有色（底/描边/字）按 fill 做 **alpha
+/// 淡入**——fill=0 整 pill 全透明、不画任何像素（卡白底单层透出、与卡面逐像素相等、不分层），
+/// fill=1 恢复本色。非动画场景调用方传 1.0 即原样。见 root_view `card_fill_color` 头注。
 fn selector_pill(
     label: SharedString,
     active: bool,
     soon: bool,
     icon: Option<&'static str>,
+    fill: f32,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -102,6 +114,13 @@ fn selector_pill(
     } else {
         (theme.background, theme.border, theme.muted_foreground)
     };
+    // 按上色进度对三色做 **alpha 淡入**（而非向卡背景色 lerp）：fill=0 时整 pill 全透明、不画任何
+    // 像素 → 卡白底单层透出、与卡面逐像素相等（不分层）；fill=1 恢复本色。改 alpha 是因为「向白 lerp」
+    // 出的是不透明色，叠在卡白底上、二者又各被整卡 opacity 乘一遍 → 块区域有效不透明度 2p-p²>p、
+    // 比卡面更实而浮出矩形（见 root_view `card_fill_color` 头注）。
+    let f = fill.clamp(0.0, 1.0);
+    let fade = |c: Hsla| c.opacity(f);
+    let (bg, border_color, fg) = (fade(bg), fade(border_color), fade(fg));
 
     let mut pill = h_flex()
         .items_center()
@@ -127,7 +146,7 @@ fn selector_pill(
 
     pill = pill.child(label);
 
-    // `.soon`：半透明 + warning 软底「即将」角标。
+    // `.soon`：半透明 + warning 软底「即将」角标。角标底/字也按 fill 做 alpha 淡入，随整 pill 同步。
     if soon {
         let warn = soft_tint(theme.warning);
         pill = pill.opacity(0.5).child(
@@ -135,8 +154,8 @@ fn selector_pill(
                 .px(px(4.))
                 .text_size(px(font::PX_9))
                 .rounded(px(radius::SM))
-                .bg(warn.bg)
-                .text_color(warn.fg)
+                .bg(fade(warn.bg))
+                .text_color(fade(warn.fg))
                 .child("即将"),
         );
     }

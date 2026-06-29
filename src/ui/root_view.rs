@@ -172,38 +172,73 @@ impl ModalAnim {
 
 #[derive(Clone, Copy, Debug)]
 struct ModalVisual {
+    /// 整卡 opacity（相对暗遮罩淡入；负责「面板整体浮入」的淡入质感）。
     card_opacity: f32,
+    /// 整卡纵向位移（进场从下方 `MODAL_ENTER` 上滑就位，退场轻微下沉）。
     card_dy: f32,
+    /// 暗遮罩压暗强度。
     scrim_alpha: f32,
+    /// **色块上色进度** 0..1：0=模态内所有高对比色块（黑 pill / 灰块 / 语义 chip）底色全部融入卡
+    /// 背景色、彼此零色差；1=各自恢复本色。供 `card_fill_color` 把任意目标色 `lerp_rgb` 向卡背景色融。
+    card_fill: f32,
+}
+
+/// 把模态内高对比色块的目标色 `target` 按上色进度 `fill` 做 **alpha 淡入**（而非向卡背景色 lerp）：
+/// `fill=0` → 全透明（该块不画第二层、卡白底单层透出 → 与周围卡面**逐像素相等**、零分层）；
+/// `fill=1` → 原样 `target`。`card_bg` 形参留作签名兼容/可读性，alpha 方案下不再参与计算。
+///
+/// **为何不用「向 `card_bg` 融色」**：lerp 出来的是**不透明**色，叠在同样不透明的卡白底之上、二者
+/// 又都被整卡 `opacity(p)` 各自乘一遍（gpui 逐 quad 独立混合，见 window.rs `paint_quad`）→ 块区域
+/// 有效不透明度 `1-(1-p)²=2p-p² > p`，比周围卡面更实 → 淡入时浮出更亮的矩形（实测「没改善」的真凶，
+/// 与 gamma 无关）。alpha 淡入令块在 `fill=0` 处**不贡献任何像素**，从根上消除这块二次作画矩形。
+fn card_fill_color(target: Hsla, _card_bg: Hsla, fill: f32) -> Hsla {
+    target.opacity(fill.clamp(0.0, 1.0))
 }
 
 fn modal_visual(progress: f32, closing: bool) -> ModalVisual {
     let p = progress.clamp(0.0, 1.0);
     if closing {
-        // 关闭：整张卡作为一个完整对象淡出，避免表面/内容/材质拆成多段退场。
+        // 关闭：整卡淡出 + 轻微下沉；色块同步融回卡背景色（避免黑实底 pill 比卡晚退、留残影）。
+        // 背景压暗**瞬间变亮**（scrim=0）：关闭是用户主动行为，压暗慢淡出只有延迟感、无信息量；
+        // 卡在亮背景上退场（macOS/iOS 做法）更干脆。
         ModalVisual {
             card_opacity: (p / 0.8).min(1.0),
             card_dy: (1.0 - p) * 8.0,
-            scrim_alpha: ((p - 0.5) / 0.5).clamp(0.0, 1.0),
+            scrim_alpha: 0.0,
+            card_fill: (p / 0.8).clamp(0.0, 1.0),
         }
     } else {
-        // 打开：**整卡不做渐进 opacity**。gpui 0.2.2 没有「离屏分组合成」——`.opacity(a)` 是把
-        // element_opacity 沿树逐层相乘、每块背景 quad / 每段文字 / 每个 SVG 各自乘 a 再分别叠加
-        // （见 window.rs `with_element_opacity` / `paint_quad`）。于是给「内部有不同底色块」的卡做
-        // 整体淡入时，深色 pill / 灰块 / 白面板各自相对其背景在 sRGB gamma 空间里以不同进度达到最终
-        // 对比，肉眼读成「各色块分层浮现」（与退场版同根因，见记忆 `gamma-alpha-fade-lag.md`）。
-        // 调曲线/时长治不了，必须不让整卡走 opacity。
+        // 打开：**明显淡入 + 上滑，且色块不分层**——靠两个正交旋钮并存达成。
         //
-        // 故进场存在感全部交给：①遮罩淡入；②整卡从下方 `MODAL_ENTER`(24px) 上滑就位
-        // （这正是居中模态 `offset::MODAL_ENTER` 注释早写明、却没落到本编辑模态的做法）。卡片本身越过
-        // 预热帧后即恒不透明 → 所有色块从第一可见帧起就是最终色、共享同一位移时序，整卡作为一个刚体浮入。
+        // 先懂 gpui 0.2.2 的硬约束：它没有「离屏分组合成」，`.opacity(a)` 是把 element_opacity 沿树
+        // 逐层相乘、每块背景 quad / 每段文字 / 每个 SVG 各自乘 a 再分别叠加（见 window.rs
+        // `with_element_opacity` / `paint_quad`）。故**单**用一个整卡 opacity 做淡入时，深色 pill / 灰块 /
+        // 白面板各自相对其背景在 sRGB gamma 空间以不同进度达到最终对比 → 肉眼读成「各色块分层浮现」
+        // （与退场黑 pill 同根因，见记忆 `gamma-alpha-fade-lag.md`）。「淡入足」与「不分层」用单一
+        // opacity 数学上互斥，调数值/曲线/时长都治不了——这是前几轮反复失败的真正原因。
         //
-        // 预热帧（progress 恰为 0）仍需隐身：原靠 `card_opacity=0`，现进场恒 1.0，故在 p≈0 时显式归零，
-        // 让那一帧（子组件首次布局 / 文本 shaping）不可见，第一真实帧 p>0 起即整卡现身、只剩上滑收尾。
+        // 解法是加**第二个旋钮**让二者解耦（即 commit 7aa87ba 退场 `pill_fade` 的进场推广）：
+        // - `card_opacity` 0→1 全程淡入：负责「面板整体浮入」的淡入质感（你要的那种淡入）。
+        // - `card_fill` 0→1 上色：把所有高对比色块（黑 pill / 灰盒 / 语义 chip）的底色/描边/字色按
+        //   **alpha 淡入**显形（见 `card_fill_color`）。fill=0 时各色块**全透明、根本不画**，那块区域
+        //   就是卡白底本身、与周围卡面逐像素相等 → 构造上不可能分层；fill→1 各块才显本色。
+        // 两旋钮各管一件事、互不打架 → 明显淡入 + 零分层兼得。
+        //
+        // **为何不能「向卡背景色 lerp」**（前一版的坑，实测「没改善」）：lerp 出的是**不透明**色，叠在
+        // 同样不透明的卡白底上、二者各被整卡 `opacity(p)` 乘一遍 → 灰盒区域有效不透明度 `2p-p² > p`、
+        // 比卡面更实而浮出矩形，且与 fill 取值无关、调曲线治不了。alpha 方案让色块作为卡的**子元素**，
+        // 实际不透明度 = 卡 `opacity(p)` × 块 `fill`，块永不会比卡面更实。
+        //
+        // fill 与 opacity **锁步即可**（都 = p）：alpha 模型下色块有效 alpha = `p × p = p²`，天然慢于
+        // 卡面的 `p` → 前段色块本就比卡面更淡、不抢跑；不必再叠幂曲线（叠了反而 `p³`、临近就位才突现）。
+        //
+        // 预热帧（progress 恰为 0）仍须隐身：p≈0 时 opacity 归零，让那一帧（子组件首次布局 / 文本
+        // shaping）不可见；第一真实帧 p>0 起整卡从透明浮现（此刻 fill≈0、色块全透明、只见纯白卡面）。
         ModalVisual {
-            card_opacity: if p <= 0.001 { 0.0 } else { 1.0 },
+            card_opacity: p,
             card_dy: (1.0 - p) * style::motion::offset::MODAL_ENTER,
             scrim_alpha: ((p - 0.1) / 0.9).clamp(0.0, 1.0),
+            card_fill: p,
         }
     }
 }
@@ -238,19 +273,32 @@ mod tests {
     }
 
     #[test]
-    fn modal_open_keeps_card_as_single_visual_unit() {
-        // 进场不再对整卡做渐进 opacity（gpui 逐图元相乘会让内部色块分层浮现）：
-        // 预热帧（p≈0）隐身，此后任何可见帧整卡恒不透明，存在感只由上滑位移承载。
+    fn modal_open_fades_in_with_synced_fill() {
+        // 进场 = 明显淡入 + 上滑 + 色块 alpha 淡入（两个旋钮，锁步推进）：
+        // - card_opacity 全程 0→1 淡入（承载「面板整体浮入」）；
+        // - card_fill 0→1 锁步同步，但作用于色块的 **alpha**（非向白 lerp）。色块是卡的子元素，
+        //   实际不透明度 = 卡 opacity(p) × fill = p²，已天然慢于卡面的 p（自带滞后，无需再加幂曲线）；
+        //   fill=0 时色块全透明、不画第二层 → 卡白底单层透出、与卡面逐像素相等（零分层）。
         let warmup = modal_visual(0.0, false);
         let early = modal_visual(0.2, false);
         let stable = modal_visual(0.5, false);
+        let done = modal_visual(1.0, false);
 
-        assert_eq!(warmup.card_opacity, 0.0, "预热帧应隐身");
-        assert_eq!(early.card_opacity, 1.0, "首个可见帧起整卡即不透明（刚体浮入）");
-        assert_eq!(stable.card_opacity, 1.0);
+        // opacity 全程淡入：p=0 透明、单调递增、p=1 满。
+        assert_eq!(warmup.card_opacity, 0.0, "起点透明（兼作预热帧隐身）");
+        assert!(early.card_opacity < stable.card_opacity, "opacity 随进度递增（淡入）");
+        assert!((done.card_opacity - 1.0).abs() < 1e-6, "就位时整卡不透明");
+        // card_fill 与 opacity 锁步：低进度趋 0（色块 alpha→0、不画 → 不分层）、就位时 1（本色）。
+        assert!(early.card_fill < stable.card_fill, "fill 随进度递增（色块逐渐显本色）");
+        assert!((done.card_fill - 1.0).abs() < 1e-6, "就位时色块恢复本色");
+        assert!(warmup.card_fill <= 0.001, "起点色块完全透明（不画第二层）");
+        // alpha 方案下 fill 与 opacity 锁步即可：实际色块 alpha = p×fill = p² 已自带滞后，
+        // 不再叠幂曲线（否则 p⁴、色块末尾突现）。锁住「fill 恰等于 opacity」防回退到幂曲线补偿。
+        assert!((stable.card_fill - stable.card_opacity).abs() < 1e-6, "fill 与 opacity 锁步");
+        assert!((early.card_fill - early.card_opacity).abs() < 1e-6, "fill 与 opacity 锁步");
         // 位移仍随进度收敛：越靠后越接近就位（dy→0）。
         assert!(early.card_dy > stable.card_dy);
-        assert!(stable.card_dy > modal_visual(1.0, false).card_dy);
+        assert!(stable.card_dy > done.card_dy);
     }
 }
 
@@ -405,6 +453,11 @@ pub struct AppView {
     toast: Option<ToastMsg>,
     /// toast 进场动画序号：每次推送 +1，作为 `with_animation` id 触发重播。
     toast_seq: usize,
+    /// 编辑模态进出场动画的「色块上色进度」（0=所有高对比色块融入卡背景色、不分层；1=各自本色）。
+    /// 每帧由 `render_edit_modal` 据 `modal_visual().card_fill` 写入，供模态内各色块渲染读取，
+    /// 实现「整卡 opacity 淡入 + 色块同步融色」二者并存而不分层（见 `modal_visual` 注释）。
+    /// 瞬态渲染态，故不参与持久化；非模态期间值无意义（默认 1.0=本色）。
+    modal_fill: f32,
 }
 
 impl AppView {
@@ -550,6 +603,7 @@ impl AppView {
             lib_desc_input,
             toast: None,
             toast_seq: 0,
+            modal_fill: 1.0,
         }
     }
 
@@ -908,6 +962,14 @@ impl AppView {
         cx.notify();
     }
 
+    /// 把模态内某高对比色块的目标色按当前 `modal_fill` 融向卡背景色（`theme.background`）。
+    /// `fill<1`（进出场动画期间）时各色块趋同于卡面、彼此零对比 → 整卡 opacity 淡入而不分层；
+    /// `fill=1`（静止展开）时原样返回。所有带独立底色的块（灰块 / 语义 chip / 方式徽标）统一走它。
+    /// 见 `modal_visual` 头注。
+    fn modal_block_color(&self, target: Hsla, cx: &App) -> Hsla {
+        card_fill_color(target, cx.theme().background, self.modal_fill)
+    }
+
     /// 渲染编辑表单（居中模态对话框）。
     ///
     /// **逐帧驱动**（见 `ModalAnim`）：每次渲染先推进 `modal_anim` 一帧，据 `progress` 算
@@ -959,6 +1021,9 @@ impl AppView {
         // 由统一 progress（0=关闭 1=打开，step 已含方向对应的缓动曲线）派生视觉态。
         // 对齐 design/my.html：编辑面板作为一张完整卡片入场，内部控件不再拆分时序。
         let visual = modal_visual(progress, closing);
+        // 把「色块上色进度」落到字段，供 render_edit_form 链路里各高对比色块读取（见 modal_visual 头注）：
+        // 整卡 opacity 淡入 + 色块底色同步 lerp 向卡背景色，二者并存而不分层。
+        self.modal_fill = visual.card_fill;
 
         // 外壳只负责承载两层：①全窗纯视觉压暗层；②从标题栏下方开始的鼠标拦截层。
         // 视觉层没有任何交互 API，不插入 hitbox；拦截层避开标题栏，让标题栏拖窗命中路径保持原样。
@@ -1229,6 +1294,10 @@ impl AppView {
         let danger = theme.danger;
         let muted = theme.muted_foreground;
         let info = theme.info;
+        // 填充块的底/描边走融色（进出场动画期向卡背景色趋同、不分层；静止时原样）。
+        // 卡面上的普通文字（标签/提示/星号）不融色，交给整卡 opacity 一起淡入即可。
+        let block_bg = self.modal_block_color(theme.secondary, cx);
+        let block_border = self.modal_block_color(theme.border, cx);
         let empty_vec = Vec::new();
         let exes = tool.map(|t| &t.exes).unwrap_or(&empty_vec);
 
@@ -1256,13 +1325,16 @@ impl AppView {
             .when(exes.len() > 1, |this| {
                 // E-006: field-note 浅 info 软底。统一走 style::soft_tint（替代手写 opacity）。
                 let tint = style::soft_tint(info);
+                let tint_bg = self.modal_block_color(tint.bg, cx);
+                let tint_border = self.modal_block_color(tint.border, cx);
+                let tint_fg = self.modal_block_color(tint.fg, cx);
                 this.child(
                     div()
                         .p_2()
                         .rounded(theme.radius)
-                        .bg(tint.bg)
+                        .bg(tint_bg)
                         .border_1()
-                        .border_color(tint.border)
+                        .border_color(tint_border)
                         .child(
                             h_flex()
                                 .gap_2()
@@ -1271,12 +1343,12 @@ impl AppView {
                                     Icon::empty()
                                         .path("icons/info.svg")
                                         .size(px(style::dims::ICON_XS))
-                                        .text_color(tint.fg),
+                                        .text_color(tint_fg),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(style::font::PX_11))
-                                        .text_color(tint.fg)
+                                        .text_color(tint_fg)
                                         .child(format!(
                                             "目录里有 {} 个可执行文件，请选择一个",
                                             exes.len()
@@ -1290,9 +1362,9 @@ impl AppView {
                 div()
                     .p_3()
                     .rounded(theme.radius)
-                    .bg(theme.secondary)
+                    .bg(block_bg)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(block_border)
                     .child(
                         h_flex()
                             .gap_2()
@@ -1317,9 +1389,9 @@ impl AppView {
                 div()
                     .p_3()
                     .rounded(theme.radius)
-                    .bg(theme.secondary)
+                    .bg(block_bg)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(block_border)
                     .child(
                         h_flex()
                             .gap_2()
@@ -1376,6 +1448,8 @@ impl AppView {
             .or_else(|| tool.entry.as_deref().and_then(resolve))
             .or_else(|| tool.exes.first());
         let selected_key = selected.map(|e| e.rel_key());
+        // 进出场动画：下拉边框（低对比灰）随其余色块一同融向卡背景色，保持整卡同步。
+        let block_border = self.modal_block_color(theme.border, cx);
 
         div()
             .relative()
@@ -1388,7 +1462,7 @@ impl AppView {
                     .rounded(theme.radius)
                     .bg(theme.background)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(block_border)
                     .cursor_pointer()
                     .hover(|s| s.border_color(theme.ring))
                     .when(self.edit_exe_expanded, |s| {
@@ -1561,6 +1635,10 @@ impl AppView {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let probe = tool.and_then(|t| t.probe.as_ref());
+        // 进出场动画：填充块底/描边、方式徽标的实心底与白字均融向卡背景色（fill<1 时不分层）。
+        let block_bg = self.modal_block_color(theme.secondary, cx);
+        let block_border = self.modal_block_color(theme.border, cx);
+        let badge_fg = self.modal_block_color(theme.background, cx);
 
         v_flex()
             .gap_1()
@@ -1569,9 +1647,9 @@ impl AppView {
                 div()
                     .p_3()
                     .rounded(theme.radius)
-                    .bg(theme.secondary)
+                    .bg(block_bg)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(block_border)
                     .child(if let Some(p) = probe {
                         // E-013: 两行结构布局
                         v_flex()
@@ -1594,14 +1672,19 @@ impl AppView {
                                             .py(px(3.))
                                             .text_size(px(style::font::PX_10))
                                             .rounded_full()
-                                            // E-016: 使用主题 token 而非硬编码
-                                            .bg(match p.method {
-                                                crate::core::models::ProbeMethod::PE => theme.info,
-                                                crate::core::models::ProbeMethod::Exec => {
-                                                    theme.warning
-                                                }
-                                            })
-                                            .text_color(theme.background)
+                                            // E-016: 使用主题 token 而非硬编码（底色融向卡背景，不分层）
+                                            .bg(self.modal_block_color(
+                                                match p.method {
+                                                    crate::core::models::ProbeMethod::PE => {
+                                                        theme.info
+                                                    }
+                                                    crate::core::models::ProbeMethod::Exec => {
+                                                        theme.warning
+                                                    }
+                                                },
+                                                cx,
+                                            ))
+                                            .text_color(badge_fg)
                                             // E-015: 使用实际 flag 而非固定 --version
                                             .child(match p.method {
                                                 crate::core::models::ProbeMethod::PE => {
@@ -1681,6 +1764,8 @@ impl AppView {
     /// 渲染更新源段控。
     fn render_source_segment(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // 进出场动画的色块上色进度（见 modal_visual 头注）：fill<1 时 pill 融向卡背景色、不分层。
+        let fill = self.modal_fill;
 
         // E-017: 5 个源 pill。**与设置页角标段控 `badge_seg` 是 my.html 同一个 `.esrc` 类**
         // （`#editSrc` / `#badgeSeg` 共用），故两者样式应完全一致。样式集中到 `src_chip`
@@ -1693,6 +1778,7 @@ impl AppView {
                 active: true,
                 soon: false,
                 icon: Some("icons/box.svg"),
+                fill,
             },
             cx,
         );
@@ -1723,6 +1809,7 @@ impl AppView {
                             active: false,
                             soon: true,
                             icon: Some("icons/box.svg"),
+                            fill,
                         },
                         cx,
                     ))
@@ -1732,6 +1819,7 @@ impl AppView {
                             active: false,
                             soon: true,
                             icon: Some("icons/box.svg"),
+                            fill,
                         },
                         cx,
                     ))
@@ -1741,6 +1829,7 @@ impl AppView {
                             active: false,
                             soon: true,
                             icon: Some("icons/link.svg"),
+                            fill,
                         },
                         cx,
                     ))
@@ -1750,6 +1839,7 @@ impl AppView {
                             active: false,
                             soon: true,
                             icon: None,
+                            fill,
                         },
                         cx,
                     )),
@@ -1798,20 +1888,24 @@ impl AppView {
                 } else {
                     theme.danger
                 });
+                // 进出场动画：语义提示块的底/描边/字均融向卡背景色（fill<1 时不分层）。
+                let block_bg = self.modal_block_color(tint.bg, cx);
+                let block_border = self.modal_block_color(tint.border, cx);
+                let block_fg = self.modal_block_color(tint.fg, cx);
                 this.child(
                     div()
                         .mt_1()
                         .p_2()
                         .rounded(theme.radius)
-                        .bg(tint.bg)
+                        .bg(block_bg)
                         .border_1()
-                        .border_color(tint.border)
+                        .border_color(block_border)
                         .child(
                             h_flex()
                                 .gap_2()
                                 .items_center()
                                 .text_size(px(style::font::PX_11))
-                                .text_color(tint.fg)
+                                .text_color(block_fg)
                                 .child(
                                     Icon::empty()
                                         .path(if is_valid {
