@@ -262,6 +262,10 @@ pub struct AppConfig {
     /// None 视为默认 "sat"。
     #[serde(default)]
     pub badge_style: Option<String>,
+    /// 上次关闭时的窗口尺寸（逻辑像素，`(宽, 高)`）。只记大小不记位置：恢复时按此尺寸居中开窗。
+    /// 最大化/全屏期间不更新此值，故恢复出的永远是上一次的窗口化尺寸。None = 用默认尺寸。
+    #[serde(default)]
+    pub window_size: Option<(f32, f32)>,
 }
 
 /// GitHub API：单个 release 的信息（仅取所需字段）。

@@ -71,6 +71,8 @@ pub struct ToastMsg {
 
 /// toast 在屏停留时长（my.html 未规定；取与 gpui-component notification 默认量级一致的 2.5s）。
 const TOAST_DWELL: Duration = Duration::from_millis(2500);
+/// 窗口尺寸落盘防抖时长：resize 停手 500ms 后才真正写一次盘（拖动期每帧都回调）。
+const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 自绘标题栏高度。所有“避开标题栏命中区”的模态遮罩都必须引用同一高度，避免视觉和 hitbox 脱节。
 const TITLE_BAR_H: f32 = 34.;
 
@@ -494,14 +496,19 @@ pub struct AppView {
     /// 实现「整卡 opacity 淡入 + 色块同步融色」二者并存而不分层（见 `modal_visual` 注释）。
     /// 瞬态渲染态，故不参与持久化；非模态期间值无意义（默认 1.0=本色）。
     modal_fill: f32,
+    /// 窗口尺寸落盘的防抖世代号：每次 resize 回调 +1，延时 task 到点比对，仅最后一次真正写盘。
+    win_save_gen: u64,
 }
 
 impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // 配置路径 = exe 同目录（绿色/便携）；算不出时退回当前目录的 config.json。
-        let config_path =
-            config::default_config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
-        let mut config = config::load(&config_path).unwrap_or_default();
+    /// 构造主视图。`config`/`config_path` 由入口（`main`）算好传入——窗口尺寸要在开窗时
+    /// 就用上 `config.window_size`，故配置加载提前到了 `main`，这里不再自行 `config::load`。
+    pub fn new(
+        mut config: crate::core::models::AppConfig,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         log::info!("从配置加载了 {} 个工具", config.tools.len());
 
         // 启动时只做零副作用候选刷新：目录多 exe 时不自动选择、不执行任何目标程序。
@@ -609,6 +616,19 @@ impl AppView {
         let edit_source_kind_select =
             cx.new(|cx| SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx));
 
+        // 监听窗口缩放：仅在「窗口化」状态记尺寸（最大化/全屏跳过，保留上次窗口化尺寸），
+        // 变化时走防抖落盘——resize 拖动每帧都回调，绝不能每帧 config::save。
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if let WindowBounds::Windowed(b) = window.window_bounds() {
+                let next = (f32::from(b.size.width), f32::from(b.size.height));
+                if this.config.window_size != Some(next) {
+                    this.config.window_size = Some(next);
+                    this.schedule_window_size_save(cx);
+                }
+            }
+        })
+        .detach();
+
         Self {
             config,
             config_path,
@@ -633,15 +653,40 @@ impl AppView {
             edit_entry_selected: None,
             pending_edit_idx: None,
             mirror_input,
-            default_dir_select,
-            timezone_select,
+            default_dir_selected,
+            default_dir_open: false,
+            default_dir_seq: 0,
+            timezone_sel_idx,
+            timezone_open: false,
+            timezone_seq: 0,
             lib_name_input,
             lib_path_input,
             lib_desc_input,
             toast: None,
             toast_seq: 0,
             modal_fill: 1.0,
+            win_save_gen: 0,
         }
+    }
+
+    /// 防抖落盘窗口尺寸：每次 resize 回调 +1 世代号并起一个延时 task，到点比对——
+    /// 期间又有 resize（世代号被顶替）则本次作废，停手 `WINDOW_SAVE_DEBOUNCE` 后才真正写一次盘。
+    /// 与主题/时区等共用 `config::save`，无新依赖；窗口尺寸纯 UI 状态，不进 e2e/检查路径。
+    fn schedule_window_size_save(&mut self, cx: &mut Context<Self>) {
+        self.win_save_gen = self.win_save_gen.wrapping_add(1);
+        let my_gen = self.win_save_gen;
+        cx.spawn(async move |this, cx| {
+            smol::Timer::after(WINDOW_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |app, _| {
+                if app.win_save_gen != my_gen {
+                    return; // 期间又 resize 了，留给最后一次保存。
+                }
+                if let Err(e) = config::save(&app.config, &app.config_path) {
+                    log::error!("保存窗口尺寸失败: {e:#}");
+                }
+            });
+        })
+        .detach();
     }
 
     /// 推送一条底部居中 toast（取代 `push_notification`；E-027）。

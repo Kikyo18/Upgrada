@@ -117,4 +117,24 @@ mod tests {
         // 清理。
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn window_size_roundtrip_and_backward_compat() {
+        // 往返：写入窗口尺寸后能原样读回。
+        let dir = std::env::temp_dir().join(format!("aforager-cfg-winsize-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.window_size = Some((1280.0, 800.0));
+        save(&cfg, &path).expect("保存应成功");
+        let loaded = load(&path).expect("读取应成功");
+        assert_eq!(loaded.window_size, Some((1280.0, 800.0)));
+
+        // 向后兼容：旧 config.json 无 window_size 字段时应解析为 None（#[serde(default)]）。
+        let legacy = r#"{ "tools": [] }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("旧配置应能解析");
+        assert_eq!(cfg.window_size, None);
+
+        // 清理。
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

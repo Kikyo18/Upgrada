@@ -11,7 +11,15 @@ use std::rc::Rc;
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode, ThemeSet};
 
+use core::config;
 use ui::root_view::AppView;
+
+/// 默认窗口尺寸（逻辑像素）：首次运行、配置无 `window_size` 时用。
+const DEFAULT_WINDOW_W: f32 = 1024.0;
+const DEFAULT_WINDOW_H: f32 = 720.0;
+/// 恢复尺寸的下限：防止配置被手改坏 / 上次在异常小窗口关闭，导致开窗即不可用。
+const MIN_WINDOW_W: f32 = 720.0;
+const MIN_WINDOW_H: f32 = 480.0;
 
 /// 内置的自定义主题（编译进二进制，用户无需外部文件）。
 ///
@@ -85,16 +93,30 @@ fn main() {
             // 套用内置自定义主题（改 src/theme.json 即可换配色）。
             apply_custom_theme(cx);
 
+            // 配置在开窗前就加载：窗口尺寸要用上 config.window_size，无法推迟到 AppView::new。
+            // 路径 = exe 同目录（绿色/便携）；算不出时退回当前目录的 config.json。
+            let config_path = config::default_config_path()
+                .unwrap_or_else(|_| std::path::PathBuf::from("config.json"));
+            let config = config::load(&config_path).unwrap_or_default();
+
+            // 只记尺寸不记位置：用上次窗口化尺寸（带下限兜底），位置交给系统居中。
+            let (w, h) = config
+                .window_size
+                .unwrap_or((DEFAULT_WINDOW_W, DEFAULT_WINDOW_H));
+            let win_size = size(px(w.max(MIN_WINDOW_W)), px(h.max(MIN_WINDOW_H)));
+            let bounds = Bounds::centered(None, win_size, cx);
+
             // 标题栏用 gpui-component 内置 `TitleBar`（见 root_view::render_title_bar）：
             // 它要求 appears_transparent + traffic_light 占位，统一走 `title_bar_options()`，
             // 这样 macOS 红绿灯位置、Windows 透明命中区都对齐组件预期。
             let options = WindowOptions {
                 titlebar: Some(gpui_component::TitleBar::title_bar_options()),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..WindowOptions::default()
             };
 
             cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| AppView::new(window, cx));
+                let view = cx.new(|cx| AppView::new(config, config_path, window, cx));
                 // 窗口的第一层必须是 Root。
                 cx.new(|cx| Root::new(view, window, cx))
             })
