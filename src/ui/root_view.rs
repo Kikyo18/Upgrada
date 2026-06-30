@@ -5,7 +5,6 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
     ActiveTheme, Icon, IndexPath, InteractiveElementExt, Root, Theme, ThemeMode, WindowExt,
-    button::{Button, ButtonVariants},
     description_list::{DescriptionItem, DescriptionList},
     h_flex,
     input::{Input, InputState},
@@ -401,6 +400,14 @@ fn timezone_items() -> Vec<SharedString> {
     items
 }
 
+/// 三个自绘下拉的标识（用于互斥 toggle / 取对应 `DropdownState`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhichDropdown {
+    Exe,
+    DefaultDir,
+    Timezone,
+}
+
 /// 应用的页面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -464,10 +471,9 @@ pub struct AppView {
     edit_pattern_input: Entity<InputState>,
     /// 编辑表单的源类型下拉
     edit_source_kind_select: Entity<SelectState<Vec<SharedString>>>,
-    /// 目标程序下拉是否展开（多 exe 时）
-    edit_exe_expanded: bool,
-    /// exe 下拉 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播（E-010）。
-    edit_exe_seq: usize,
+    /// 「目标程序」exe 下拉的状态（多 exe 时；展开标志 + 进场 seq + 触发器 bounds）。
+    /// 菜单提到模态层浮层，躲开 `scroll_form` 滚动裁剪与后续表单字段的覆盖绘制。
+    exe_dd: crate::ui::dropdown::DropdownState,
     /// 高级折叠区（资源匹配）是否展开
     edit_adv_expanded: bool,
     /// 高级区 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播（E-020）。
@@ -481,16 +487,12 @@ pub struct AppView {
     /// 设置页「默认安装目录」自绘下拉的暂存选中目录名（None=未选/无目录）。
     /// 与现有「点选暂存、保存按钮落盘」模型一致：点选项只改它，`save_settings` 时才写回 config。
     default_dir_selected: Option<String>,
-    /// 「默认安装目录」自绘下拉是否展开。
-    default_dir_open: bool,
-    /// 「默认安装目录」下拉 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播。
-    default_dir_seq: usize,
+    /// 「默认安装目录」下拉的状态（展开标志 + 进场 seq + 触发器 bounds）。
+    default_dir_dd: crate::ui::dropdown::DropdownState,
     /// 设置页「时区」自绘下拉的暂存选中索引（0=跟随系统，1.. 对应 `TIMEZONES[idx-1]`）。
     timezone_sel_idx: usize,
-    /// 「时区」自绘下拉是否展开。
-    timezone_open: bool,
-    /// 「时区」下拉 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播。
-    timezone_seq: usize,
+    /// 「时区」下拉的状态（展开标志 + 进场 seq + 触发器 bounds）。
+    timezone_dd: crate::ui::dropdown::DropdownState,
     // 库页面「新增目录」弹窗里的表单输入框
     lib_name_input: Entity<InputState>,
     lib_path_input: Entity<InputState>,
@@ -655,19 +657,16 @@ impl AppView {
             edit_repo_input,
             edit_pattern_input,
             edit_source_kind_select,
-            edit_exe_expanded: false,
+            exe_dd: Default::default(),
             edit_adv_expanded: false,
-            edit_exe_seq: 0,
             edit_adv_seq: 0,
             edit_entry_selected: None,
             pending_edit_idx: None,
             mirror_input,
             default_dir_selected,
-            default_dir_open: false,
-            default_dir_seq: 0,
+            default_dir_dd: Default::default(),
             timezone_sel_idx,
-            timezone_open: false,
-            timezone_seq: 0,
+            timezone_dd: Default::default(),
             lib_name_input,
             lib_path_input,
             lib_desc_input,
@@ -986,339 +985,231 @@ impl AppView {
         row
     }
 
-    // —— 设置页自绘下拉（my.html `.set-select`：触发器 + 浮层菜单，统一替代 gpui-component Select）——
+    // —— 设置页自绘下拉（统一走 `crate::ui::dropdown` 模块；三处下拉共用一套外观/机制/状态）——
 
-    /// 展开/收起「默认安装目录」下拉。打开它的同时收起时区下拉（同一时刻只展开一个），
-    /// chevron 序号 +1 触发旋转重播。
-    fn toggle_default_dir(&mut self, cx: &mut Context<Self>) {
-        self.default_dir_open = !self.default_dir_open;
-        self.default_dir_seq += 1;
-        if self.default_dir_open {
-            self.timezone_open = false;
+    /// 打开/收起某个下拉（互斥：开一个自动关其余）。`which` 标识哪个；`was_open` 是触发器点击
+    /// **那一刻的渲染期快照**（不能在此读实时 `is_open()`——全屏捕获层先 fire close 改了实时态，
+    /// 见 `dropdown_trigger` 头注的竞态）。互斥不变量收成一处。
+    fn toggle_dropdown(&mut self, which: WhichDropdown, was_open: bool, cx: &mut Context<Self>) {
+        // 先全关（含自己），再视情况开自己 → 天然互斥。
+        self.exe_dd.close();
+        self.default_dir_dd.close();
+        self.timezone_dd.close();
+        if !was_open {
+            self.dropdown_mut(which).toggle(); // 快照为「关」→ 这次点击意图是开
         }
         cx.notify();
+    }
+
+    fn dropdown_mut(&mut self, which: WhichDropdown) -> &mut crate::ui::dropdown::DropdownState {
+        match which {
+            WhichDropdown::Exe => &mut self.exe_dd,
+            WhichDropdown::DefaultDir => &mut self.default_dir_dd,
+            WhichDropdown::Timezone => &mut self.timezone_dd,
+        }
     }
 
     /// 暂存「默认安装目录」选中项（点选即收起；落盘仍由「保存设置」统一触发）。
     fn select_default_dir(&mut self, name: String, cx: &mut Context<Self>) {
         self.default_dir_selected = Some(name);
-        self.default_dir_open = false;
-        self.default_dir_seq += 1;
-        cx.notify();
-    }
-
-    /// 展开/收起「时区」下拉。打开它的同时收起目录下拉。
-    fn toggle_timezone(&mut self, cx: &mut Context<Self>) {
-        self.timezone_open = !self.timezone_open;
-        self.timezone_seq += 1;
-        if self.timezone_open {
-            self.default_dir_open = false;
-        }
+        self.default_dir_dd.close();
         cx.notify();
     }
 
     /// 暂存「时区」选中索引（0=跟随系统；点选即收起；落盘由「保存设置」触发）。
     fn select_timezone(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.timezone_sel_idx = idx;
-        self.timezone_open = false;
-        self.timezone_seq += 1;
+        self.timezone_dd.close();
         cx.notify();
     }
 
-    /// 自绘下拉触发器（my.html `.set-trigger`）：前导图标 + 主名（占位时 faint）+ 旋转 chevron。
-    /// `open` 态描边走 ring + ring 软光圈，对齐 `.set-trigger.open`。
-    fn set_trigger(
-        &self,
-        icon_path: &'static str,
-        name: impl Into<SharedString>,
-        is_placeholder: bool,
-        open: bool,
-        chev: (&'static str, usize),
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (chev_key, chev_seq) = chev;
-        let theme = cx.theme();
-        let name_color = if is_placeholder {
-            style::faint(theme)
-        } else {
-            theme.foreground
-        };
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .px(px(11.))
-            .py(px(8.))
-            .rounded(theme.radius)
-            .bg(theme.background)
-            .border_1()
-            .text_size(px(style::font::PX_12_5))
-            .cursor_pointer()
-            .map(|b| {
-                if open {
-                    b.border_color(theme.ring)
-                        .shadow(vec![BoxShadow {
-                            color: theme.ring.opacity(0.18),
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(3.),
-                        }])
-                } else {
-                    b.border_color(theme.border)
-                        .hover(|s| s.border_color(theme.muted_foreground))
-                }
-            })
-            .child(
-                Icon::empty()
-                    .path(icon_path)
-                    .size(px(style::dims::ICON_SM))
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(name_color)
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .child(name.into()),
-            )
-            .child(chev_rotating(
-                chev_key,
-                chev_seq,
-                open,
-                theme.muted_foreground,
-            ))
+    /// 关闭设置页两个下拉（外点捕获层 / 选完项调用）。
+    fn close_settings_menus(&mut self, cx: &mut Context<Self>) {
+        let a = self.default_dir_dd.close();
+        let b = self.timezone_dd.close();
+        if a || b {
+            cx.notify();
+        }
     }
 
-    /// 自绘下拉单个选项（my.html `.set-opt`）：18px 勾选列 + 主名/副说明两行。
-    /// 选中项左侧显示 success 勾，hover 走 secondary 底。
-    fn set_option(
-        &self,
-        id: impl Into<ElementId>,
-        name: impl Into<SharedString>,
-        sub: impl Into<SharedString>,
-        selected: bool,
-        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        h_flex()
-            .id(id.into())
-            .w_full()
-            .items_center()
-            .gap(px(9.))
-            .px(px(9.))
-            .py(px(8.))
-            .rounded(theme.radius)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.secondary))
-            .child(
-                // 18px 勾选列（对齐 my.html grid 首列）。
-                div()
-                    .w(px(style::ctxmenu::LEAD_W))
-                    .flex_shrink_0()
-                    .when(selected, |this| {
-                        this.child(
-                            Icon::empty()
-                                .path("icons/check.svg")
-                                .size(px(style::dims::ICON_XS))
-                                .text_color(theme.success),
+    /// 构建某个设置页下拉的菜单项（不含动画/定位，那些在 overlay 里）。
+    fn settings_menu_items(&self, which: WhichDropdown, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::ui::dropdown::{dropdown_divider, dropdown_option};
+        match which {
+            WhichDropdown::DefaultDir => {
+                let selected = self.default_dir_selected.clone();
+                self.config
+                    .install_dirs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        let name = d.name.clone();
+                        let is_sel = selected.as_deref() == Some(name.as_str());
+                        let name_for_click = name.clone();
+                        dropdown_option(
+                            ("dir-opt", i),
+                            name.clone(),
+                            d.path.display().to_string(),
+                            None,
+                            is_sel,
+                            move |this: &mut Self, _w, cx| {
+                                this.select_default_dir(name_for_click.clone(), cx)
+                            },
+                            cx,
                         )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(style::font::PX_12_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .child(name.into()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(style::font::PX_10))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(style::faint(theme))
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .child(sub.into()),
-                    ),
-            )
-            .on_click(cx.listener(move |this, _ev, window, cx| on_click(this, window, cx)))
-            .into_any_element()
-    }
-
-    /// 自绘下拉浮层外壳（my.html `.set-menu`）：绝对定位贴触发器下方、popover 底 + 圆角 + 阴影，
-    /// 内部最高 220px 滚动。`seq` 作为 spring 进场动画 id（每次展开重播，从上方收敛滑入，
-    /// 对齐 exe 下拉：浮层只滑入、不做 opacity，避免不透明浮层与浅底混合褪色）。
-    fn set_menu(
-        &self,
-        seq: usize,
-        anim_key: &'static str,
-        items: Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let popover = theme.popover;
-        let border = theme.border;
-        div()
-            .absolute()
-            .top_full()
-            .left_0()
-            .right_0()
-            .bg(popover)
-            .rounded(px(style::radius::LG))
-            .border_1()
-            .border_color(border)
-            .shadow_lg()
-            .child(
-                v_flex()
-                    .id(anim_key)
-                    .p(px(5.))
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .children(items),
-            )
-            .with_animation(
-                (anim_key, seq),
-                Animation::new(style::motion::dur::DROPDOWN)
-                    .with_easing(style::motion::ease_primary()),
-                |this, delta| {
-                    // 菜单已 absolute + top_full 定位，animator 不写 .top（会覆盖定位）；
-                    // 位移用 mt：基线 6px 再叠加 spring 收敛位移，overshoot 自然回弹。
-                    let s = style::motion::spring_value(delta);
-                    this.mt(px(6.0 + (1.0 - s) * -style::motion::offset::DROPDOWN))
-                },
-            )
-            .into_any_element()
-    }
-
-    /// 自绘「默认安装目录」下拉（my.html 默认目录 `.set-select`）。
-    /// 值=目录库条目名，副说明=该目录的实际路径；触发器前导用 folder 图标。
-    fn render_default_dir_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 暂存选中目录名（保存时才落 config）；为空时显示占位。
-        let selected = self.default_dir_selected.clone();
-        let trigger_name = selected
-            .clone()
-            .unwrap_or_else(|| "选择默认目录".to_string());
-        let is_placeholder = selected.is_none();
-
-        let menu = if self.default_dir_open {
-            let items: Vec<AnyElement> = self
-                .config
-                .install_dirs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    let name = d.name.clone();
-                    let is_sel = selected.as_deref() == Some(name.as_str());
-                    let name_for_click = name.clone();
-                    self.set_option(
-                        ("dir-opt", i),
-                        name.clone(),
-                        d.path.display().to_string(),
-                        is_sel,
-                        move |this, _w, cx| this.select_default_dir(name_for_click.clone(), cx),
-                        cx,
-                    )
-                })
-                .collect();
-            Some(self.set_menu(self.default_dir_seq, "dir-menu", items, cx))
-        } else {
-            None
-        };
-
-        div()
-            .w(px(style::dims::SETTINGS_SELECT_W))
-            .relative()
-            .child(
-                self.set_trigger(
-                    "icons/folder.svg",
-                    trigger_name,
-                    is_placeholder,
-                    self.default_dir_open,
-                    ("chev-dir", self.default_dir_seq),
+                    })
+                    .collect()
+            }
+            WhichDropdown::Timezone => {
+                let sel = self.timezone_sel_idx;
+                let divider_color = cx.theme().table_row_border;
+                let mut items: Vec<AnyElement> = Vec::with_capacity(TIMEZONES.len() + 2);
+                // 首项：跟随系统（副说明=自动检测系统时区）。
+                items.push(dropdown_option(
+                    ("tz-opt", 0usize),
+                    follow_system_label(),
+                    "自动检测系统时区",
+                    None,
+                    sel == 0,
+                    move |this: &mut Self, _w, cx| this.select_timezone(0, cx),
                     cx,
-                )
-                .id("dir-trigger")
-                .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_default_dir(cx))),
-            )
-            .children(menu)
+                ));
+                // 分隔线（my.html `.set-divider`）：跟随系统与手动档之间。
+                items.push(dropdown_divider(divider_color));
+                // 全部手动时区档。
+                for (i, (off, region)) in TIMEZONES.iter().enumerate() {
+                    let idx = i + 1;
+                    items.push(dropdown_option(
+                        ("tz-opt", idx),
+                        crate::core::timefmt::offset_label(*off),
+                        *region,
+                        None,
+                        sel == idx,
+                        move |this: &mut Self, _w, cx| this.select_timezone(idx, cx),
+                        cx,
+                    ));
+                }
+                items
+            }
+            WhichDropdown::Exe => Vec::new(),
+        }
     }
 
-    /// 自绘「时区」下拉（my.html 时区 `.set-select`）：首项「跟随系统（探测偏移）」，
-    /// 其后接一条分隔线，再列全部 `UTC±HH:MM 区域` 档；触发器前导用 clock 图标。
+    /// 设置页两个下拉的浮层（各自独立 tick + 渲染）。**关键**：两个都各自推进、各自产出，
+    /// 而非二选一——否则两下拉互切时，正在退场的那个独占渲染、新开的那个 tick 永不被调用、
+    /// progress 卡 0，等轮到它时 `start.elapsed()` 已过 → 直接跳到位、无动画蹦出（子代理诊断的根因 2）。
+    /// 返回 0~2 个浮层，调用方 `.children(...)` 摊平挂到 app 根层（躲开设置页滚动裁剪与下方覆盖绘制）。
+    fn render_settings_menu_overlays(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        [WhichDropdown::DefaultDir, WhichDropdown::Timezone]
+            .into_iter()
+            .filter_map(|which| self.render_settings_one_overlay(which, window, cx))
+            .collect()
+    }
+
+    /// 渲染单个设置下拉的浮层（独立 tick）。不可见 → None。
+    fn render_settings_one_overlay(
+        &mut self,
+        which: WhichDropdown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.dropdown_mut(which).is_visible() {
+            return None;
+        }
+        let bounds = self.dropdown_mut(which).bounds?;
+        // 推进动画一帧：仍在过渡→请求下一帧；刚退场到底→notify 调度一帧把浮层（含透明捕获层）卸载。
+        let (progress, animating) = self.dropdown_mut(which).tick();
+        if animating {
+            window.request_animation_frame();
+        } else if progress <= 0.001 {
+            cx.notify();
+            return None;
+        }
+
+        let items = self.settings_menu_items(which, cx);
+        let menu = crate::ui::dropdown::MenuStyle {
+            bg: cx.theme().popover,
+            max_h: 220.,
+            inner_pad: 5.,
+            priority: 1,
+        };
+        let menu_h = self.dropdown_mut(which).menu_h;
+        Some(crate::ui::dropdown::dropdown_overlay(
+            bounds,
+            items,
+            progress,
+            menu,
+            menu_h,
+            |this: &mut Self, _w, cx| this.close_settings_menus(cx),
+            move |this: &mut Self, h, cx| {
+                if this.dropdown_mut(which).set_menu_h(h) {
+                    cx.notify();
+                }
+            },
+            window,
+            cx,
+        ))
+    }
+
+    /// 「默认安装目录」下拉触发器（菜单本体走根层浮层 `render_settings_menu_overlay`）。
+    fn render_default_dir_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.default_dir_selected.clone();
+        let is_placeholder = selected.is_none();
+        let trigger_name = selected.unwrap_or_else(|| "选择默认目录".to_string());
+
+        div().w(px(style::dims::SETTINGS_SELECT_W)).child(
+            crate::ui::dropdown::dropdown_trigger(
+                "dir-trigger",
+                "chev-dir",
+                "icons/folder.svg",
+                trigger_name,
+                is_placeholder,
+                &self.default_dir_dd,
+                |this: &mut Self, was_open, _w, cx| {
+                    this.toggle_dropdown(WhichDropdown::DefaultDir, was_open, cx)
+                },
+                |this: &mut Self, b, cx| {
+                    if this.default_dir_dd.set_bounds(b) {
+                        cx.notify();
+                    }
+                },
+                cx,
+            ),
+        )
+    }
+
+    /// 「时区」下拉触发器（菜单本体同走根层浮层）。
     fn render_timezone_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sel = self.timezone_sel_idx;
-        let follow_label = follow_system_label();
-        // 触发器显示当前选中项的主名。
         let trigger_name = if sel == 0 {
-            follow_label.clone()
+            follow_system_label()
         } else {
             crate::core::timefmt::offset_label(TIMEZONES[sel - 1].0)
         };
 
-        let menu = if self.timezone_open {
-            let divider_color = cx.theme().table_row_border;
-            let mut items: Vec<AnyElement> = Vec::with_capacity(TIMEZONES.len() + 2);
-            // 首项：跟随系统（副说明=自动检测系统时区）。
-            items.push(self.set_option(
-                ("tz-opt", 0usize),
-                follow_label.clone(),
-                "自动检测系统时区",
-                sel == 0,
-                move |this, _w, cx| this.select_timezone(0, cx),
+        div().w(px(style::dims::SETTINGS_SELECT_W)).child(
+            crate::ui::dropdown::dropdown_trigger(
+                "tz-trigger",
+                "chev-tz",
+                "icons/clock.svg",
+                trigger_name,
+                false,
+                &self.timezone_dd,
+                |this: &mut Self, was_open, _w, cx| {
+                    this.toggle_dropdown(WhichDropdown::Timezone, was_open, cx)
+                },
+                |this: &mut Self, b, cx| {
+                    if this.timezone_dd.set_bounds(b) {
+                        cx.notify();
+                    }
+                },
                 cx,
-            ));
-            // 分隔线（my.html `.set-divider`）：跟随系统与手动档之间。
-            items.push(
-                div()
-                    .h(px(1.))
-                    .mx(px(7.))
-                    .my(px(5.))
-                    .bg(divider_color)
-                    .into_any_element(),
-            );
-            // 全部手动时区档。
-            for (i, (off, region)) in TIMEZONES.iter().enumerate() {
-                let idx = i + 1;
-                items.push(self.set_option(
-                    ("tz-opt", idx),
-                    crate::core::timefmt::offset_label(*off),
-                    *region,
-                    sel == idx,
-                    move |this, _w, cx| this.select_timezone(idx, cx),
-                    cx,
-                ));
-            }
-            Some(self.set_menu(self.timezone_seq, "tz-menu", items, cx))
-        } else {
-            None
-        };
-
-        div()
-            .w(px(style::dims::SETTINGS_SELECT_W))
-            .relative()
-            .child(
-                self.set_trigger(
-                    "icons/clock.svg",
-                    trigger_name,
-                    false,
-                    self.timezone_open,
-                    ("chev-tz", self.timezone_seq),
-                    cx,
-                )
-                .id("tz-trigger")
-                .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_timezone(cx))),
-            )
-            .children(menu)
+            ),
+        )
     }
 
     /// 重新探测平台并写回配置（关于页按钮；Q6：连微架构一起刷）。
@@ -1375,7 +1266,7 @@ impl AppView {
             self.active_modal = ActiveModal::None;
             self.edit_tool_idx = None;
             self.dir_edit_idx = None;
-            self.edit_exe_expanded = false;
+            self.exe_dd.close();
             self.edit_adv_expanded = false;
             self.edit_entry_selected = None;
             cx.notify();
@@ -1390,7 +1281,9 @@ impl AppView {
         match which {
             ActiveModal::DirForm => self.render_dir_modal_inner(visual, cx).into_any_element(),
             // EditTool 及 None（卸载残影帧）都渲染编辑工具内容。
-            _ => self.render_edit_modal_inner(visual, cx).into_any_element(),
+            _ => self
+                .render_edit_modal_inner(visual, window, cx)
+                .into_any_element(),
         }
     }
 
@@ -1399,6 +1292,7 @@ impl AppView {
     fn render_edit_modal_inner(
         &mut self,
         visual: ModalVisual,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_new = self.edit_tool_idx.is_none();
@@ -1444,7 +1338,7 @@ impl AppView {
             )
             .into_any_element();
 
-        modal_shell(
+        let shell = modal_shell(
             SharedString::from(title),
             style::dims::MODAL_W,
             header_extra,
@@ -1455,7 +1349,15 @@ impl AppView {
                 this.request_close_edit_modal(cx);
             })),
             cx,
-        )
+        );
+
+        // exe 下拉菜单叠在 modal_shell 之上（模态层浮层）：躲开 scroll_form 裁剪与下方字段覆盖，
+        // 同设置页下拉的根因修法（见 [[gpui-border-paints-after-children]]）。
+        div()
+            .absolute()
+            .inset_0()
+            .child(shell)
+            .children(self.render_exe_menu_overlay(window, cx))
     }
 
     /// 「添加/编辑目录」模态的具体内容（标题 / 三字段表单 / 取消提交按钮）。
@@ -1827,9 +1729,9 @@ impl AppView {
             })
     }
 
-    /// 渲染多exe下拉选择器。
+    /// 渲染多 exe 下拉的**触发器**（统一走 `dropdown_trigger`；菜单本体走模态层浮层
+    /// `render_exe_menu_overlay`）。主名 = 当前选中的 exe 文件名（与设置页两下拉同一形态）。
     fn render_exe_dropdown(&self, tool: &TrackedTool, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         // E-008: 选中态读「暂存选择」(edit_entry_selected，存 rel_key)，不读 live config；
         // 暂存为空时回退工具已存的 entry，再回退首个候选。先按 rel_key 匹配、再按文件名兜底。
         let staged = self.edit_entry_selected.as_deref();
@@ -1843,184 +1745,130 @@ impl AppView {
             .and_then(resolve)
             .or_else(|| tool.entry.as_deref().and_then(resolve))
             .or_else(|| tool.exes.first());
-        let selected_key = selected.map(|e| e.rel_key());
-        // 进出场动画：下拉边框（低对比灰）随其余色块一同融向卡背景色，保持整卡同步。
-        let block_border = self.modal_block_color(theme.border, cx);
+        let trigger_name = selected
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "选择目标程序".to_string());
+        let is_placeholder = selected.is_none();
 
-        div()
-            .relative()
-            .child(
-                // E-010: 触发器改为带边框的输入型下拉控件
-                div()
-                    .id("exe-dropdown-trigger")
-                    .w_full()
-                    .p_3()
-                    .rounded(theme.radius)
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(block_border)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(theme.ring))
-                    .when(self.edit_exe_expanded, |s| {
-                        s.border_color(theme.ring).shadow_sm()
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        Icon::empty()
-                                            .path("icons/file.svg")
-                                            .size(px(style::dims::ICON_SM)),
-                                    )
-                                    .when_some(selected, |this, exe| {
-                                        this.child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(style::font::PX_12_5))
-                                                        .font_family(theme.mono_font_family.clone())
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(exe.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(style::font::PX_11))
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{} · {}",
-                                                            exe.size.as_deref().unwrap_or("—"),
-                                                            exe.sub_path
-                                                        )),
-                                                ),
-                                        )
-                                    }),
-                            )
-                            .child(chev_rotating(
-                                "chev-exe",
-                                self.edit_exe_seq,
-                                self.edit_exe_expanded,
-                                if self.edit_exe_expanded {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            )),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.edit_exe_expanded = !this.edit_exe_expanded;
-                            this.edit_exe_seq += 1; // E-010: 触发 chevron 旋转重播
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .when(self.edit_exe_expanded, |container| {
-                let exe_seq = self.edit_exe_seq;
-                container.child(
-                    // 下拉菜单：spring 进场（淡入 + 从上方 DROPDOWN 位移收敛回弹），
-                    // id 含 edit_exe_seq（每次展开自增）→ 重播。
-                    div()
-                        .absolute()
-                        .top_full()
-                        .left_0()
-                        .right_0()
-                        .bg(theme.background)
-                        .rounded(theme.radius_lg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .child(
-                            v_flex().children(tool.exes.iter().enumerate().map(|(i, exe)| {
-                                let exe_key = exe.rel_key();
-                                let is_selected = selected_key.as_deref() == Some(exe_key.as_str());
-                                let exe_sub = exe.sub_path.clone();
-                                let exe_size = exe.size.clone();
-                                let exe_key_for_click = exe_key.clone();
-                                Button::new(("exe-item", i))
-                                    .ghost()
-                                    .w_full()
-                                    .when(i > 0, |b| b.border_t_1().border_color(theme.border))
-                                    .when(is_selected, |b| b.primary())
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        // E-008: 只暂存选择（rel_key），保存时才写回 config；取消则丢弃。
-                                        this.edit_entry_selected = Some(exe_key_for_click.clone());
-                                        log::info!("暂存目标程序选择: {}", exe_key_for_click);
-                                        this.edit_exe_expanded = false;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(div().w(px(style::dims::ICON_SM)).when(
-                                                is_selected,
-                                                |this| {
-                                                    this.child(
-                                                        Icon::empty()
-                                                            .path("icons/check.svg")
-                                                            .size(px(style::dims::ICON_XS))
-                                                            .text_color(theme.primary),
-                                                    )
-                                                },
-                                            ))
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(style::font::PX_12_5))
-                                                            .font_family(
-                                                                theme.mono_font_family.clone(),
-                                                            )
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child(exe.name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(style::font::PX_11))
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(exe_sub),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(style::font::PX_11))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(
-                                                        exe_size.unwrap_or_else(|| "—".to_string()),
-                                                    ),
-                                            ),
-                                    )
-                            })),
-                        )
-                        // 进场：**只 spring 滑入、不做 opacity**（不透明 popover 与浅色表单 opacity
-                        // 淡入会轻微混合褪色；统一原则——浮层只滑入、永远不透明）。从上方 DROPDOWN
-                        // 位移 spring 收敛到位（id 含 edit_exe_seq → 每次展开重播）。
-                        .with_animation(
-                            ("exe-menu-in", exe_seq),
-                            Animation::new(style::motion::dur::DROPDOWN)
-                                .with_easing(style::motion::ease_primary()),
-                            |this, delta| {
-                                // 菜单已 absolute + top_full 定位，animator 不写 .top（会覆盖定位）；
-                                // 位移用 mt（margin-top）：基线 4px 再叠加收敛位移，spring overshoot 自然回弹。
-                                // ⚠️ spring 放进闭包算位移，easing 用 ease_primary（输出 ∈[0,1]）——
-                                // 否则触发 gpui easing 的 debug_assert(delta∈[0,1]) 而 panic。
-                                let s = style::motion::spring_value(delta);
-                                this.mt(px(4.0 + (1.0 - s) * -style::motion::offset::DROPDOWN))
-                            },
-                        ),
+        crate::ui::dropdown::dropdown_trigger(
+            "exe-dropdown-trigger",
+            "chev-exe",
+            "icons/file.svg",
+            trigger_name,
+            is_placeholder,
+            &self.exe_dd,
+            |this: &mut Self, was_open, _w, cx| {
+                this.toggle_dropdown(WhichDropdown::Exe, was_open, cx)
+            },
+            |this: &mut Self, b, cx| {
+                if this.exe_dd.set_bounds(b) {
+                    cx.notify();
+                }
+            },
+            cx,
+        )
+    }
+
+    /// exe 下拉菜单项（不含动画/定位，那些在 overlay 里）。无工具 → 空。
+    fn exe_menu_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(tool) = self.edit_tool_idx.and_then(|idx| self.config.tools.get(idx)) else {
+            return Vec::new();
+        };
+        let staged = self.edit_entry_selected.as_deref();
+        let resolve = |key: &str| {
+            tool.exes
+                .iter()
+                .find(|e| e.rel_key() == key)
+                .or_else(|| tool.exes.iter().find(|e| e.name == key))
+        };
+        let selected_key = staged
+            .and_then(resolve)
+            .or_else(|| tool.entry.as_deref().and_then(resolve))
+            .or_else(|| tool.exes.first())
+            .map(|e| e.rel_key());
+
+        // 统一走 `dropdown_option`：主名=exe 文件名、副说明=子路径、尾部 meta=文件大小。
+        let items: Vec<AnyElement> = tool
+            .exes
+            .iter()
+            .enumerate()
+            .map(|(i, exe)| {
+                let exe_key = exe.rel_key();
+                let is_selected = selected_key.as_deref() == Some(exe_key.as_str());
+                let sub = SharedString::from(exe.sub_path.clone());
+                let meta = exe.size.clone().map(SharedString::from);
+                let exe_key_for_click = exe_key.clone();
+                crate::ui::dropdown::dropdown_option(
+                    ("exe-opt", i),
+                    exe.name.clone(),
+                    sub,
+                    meta,
+                    is_selected,
+                    move |this: &mut Self, _w, cx| {
+                        // E-008: 只暂存选择（rel_key），保存时才写回 config；取消则丢弃。
+                        this.edit_entry_selected = Some(exe_key_for_click.clone());
+                        log::info!("暂存目标程序选择: {}", exe_key_for_click);
+                        this.exe_dd.close();
+                        cx.notify();
+                    },
+                    cx,
                 )
             })
+            .collect();
+        items
+    }
+
+    /// 在**模态层**叠出 exe 下拉菜单（编辑模态本身已是根层全屏浮层，故菜单只需提到模态之上、
+    /// scroll_form 之外，即可躲开滚动裁剪与后续表单字段的覆盖绘制）。机制走统一的 `dropdown_overlay`。
+    /// `priority: 2` 高于模态默认层，确保盖住表单。
+    fn render_exe_menu_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.exe_dd.is_visible() {
+            return None;
+        }
+        let bounds = self.exe_dd.bounds?;
+        // 推进动画一帧：仍在过渡→请求下一帧；刚退场到底→notify 调度一帧把浮层卸载。
+        let (progress, animating) = self.exe_dd.tick();
+        if animating {
+            window.request_animation_frame();
+        } else if progress <= 0.001 {
+            cx.notify();
+            return None;
+        }
+
+        let items = self.exe_menu_items(cx);
+        let menu = crate::ui::dropdown::MenuStyle {
+            bg: cx.theme().background, // 模态内贴合卡面，不用 popover
+            max_h: 240.,
+            inner_pad: 0.,
+            priority: 2,
+        };
+        let menu_h = self.exe_dd.menu_h;
+        Some(crate::ui::dropdown::dropdown_overlay(
+            bounds,
+            items,
+            progress,
+            menu,
+            menu_h,
+            |this: &mut Self, _w, cx| this.close_exe_menu(cx),
+            |this: &mut Self, h, cx| {
+                if this.exe_dd.set_menu_h(h) {
+                    cx.notify();
+                }
+            },
+            window,
+            cx,
+        ))
+    }
+
+    /// 关闭 exe 下拉（外点捕获层 / 选完项调用）。chevron 收起重播。
+    fn close_exe_menu(&mut self, cx: &mut Context<Self>) {
+        if self.exe_dd.close() {
+            cx.notify();
+        }
     }
 
     /// 渲染探测结果回显。
@@ -2403,7 +2251,7 @@ impl AppView {
                                                     .child("高级：资源匹配规则"),
                                             ),
                                     )
-                                    .child(chev_rotating(
+                                    .child(crate::ui::dropdown::chev_rotating(
                                         "chev-adv",
                                         self.edit_adv_seq,
                                         self.edit_adv_expanded,
@@ -3648,45 +3496,6 @@ fn collapsible(seq: usize, max_h: f32, content: AnyElement) -> impl IntoElement 
     )
 }
 
-/// 旋转的 chevron 图标（exe 下拉头 / 高级折叠头）。
-///
-/// 对齐 my.html `.chev transition:transform .2s`：展开转到 180°、收起转回 0°。
-/// gpui-component `Icon::rotate` 是绕中心真旋转（`Transformation::rotate`）；这里包一个 `Div`，
-/// animator 每帧按 `delta` 重建 Icon 设**绝对**角度（不叠加——每帧从缓存的空 div 重建一个子元素），
-/// `seq` 作为 id 触发重播（E-010/E-020 原 TODO 的「复杂 ID 管理」之解）。
-///
-/// `seq==0`（首帧、从未 toggle）时不做动画，直接静态渲染到位角度，避免首次挂载从反方向「自旋」。
-fn chev_rotating(key: &'static str, seq: usize, expanded: bool, color: Hsla) -> AnyElement {
-    use std::f32::consts::PI;
-    let icon = move |angle: f32| {
-        Icon::empty()
-            .path("icons/chevron-down.svg")
-            .size(px(style::dims::ICON_SM))
-            .text_color(color)
-            .rotate(radians(angle))
-    };
-    if seq == 0 {
-        // 静态到位（收起 0° / 展开 180°），无动画。
-        let rest = if expanded { PI } else { 0. };
-        return div().child(icon(rest)).into_any_element();
-    }
-    // 展开：0→π；收起：π→0。每帧绝对角度，避免 Icon::rotate 叠加累积。
-    div()
-        .with_animation(
-            (key, seq),
-            Animation::new(style::motion::dur::CHEVRON).with_easing(style::motion::ease_primary()),
-            move |this, delta| {
-                let angle = if expanded {
-                    delta * PI
-                } else {
-                    (1. - delta) * PI
-                };
-                this.child(icon(angle))
-            },
-        )
-        .into_any_element()
-}
-
 /// 底部居中 toast（自绘，对齐 my.html `.toast`）。
 ///
 /// 视觉：`primary` 底 + `primary_foreground` 字、12.5px、padding 9/16、药丸（radius 20）、
@@ -4268,6 +4077,7 @@ impl Render for AppView {
             })
             .children(self.render_popover_overlay(window, cx))
             .children(self.render_ctx_menu_overlay(window, cx))
+            .children(self.render_settings_menu_overlays(window, cx))
             // 自绘底部居中 toast（E-027，取代主动 push_notification）。
             .when_some(self.toast.clone(), |root, toast| {
                 root.child(render_toast(&toast, cx))

@@ -405,8 +405,9 @@ pub mod motion {
     pub mod offset {
         /// 右键菜单进场上移（对齐 my.html `ctxin` translateY(-4px)；配合 opacity 淡入还原浮现感）。
         pub const CTX_MENU: f32 = 4.;
-        /// exe / set 下拉进场上移（自主设计：纯滑入，从上方 10px 收敛）。
-        pub const DROPDOWN: f32 = 10.;
+        /// exe / set 下拉进场上移：对齐 my.html `.set-menu` 的 `ctxin` `translateY(-4px)→0`
+        /// （配 opacity 淡入还原浮现感，不再用过大的 10px 长滑——那读作「拖沓」）。
+        pub const DROPDOWN: f32 = 4.;
         /// ⋯ 弹卡本体进场上移（`.popover` translateY(-6px)）。
         pub const POPOVER: f32 = 6.;
         /// `?` 气泡进场下移收敛（`.qtip` translateY(3px)→0）。

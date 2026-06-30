@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod btn;
 pub mod config_store;
+pub mod dropdown;
 pub mod font;
 pub mod help_hint;
 pub mod root_view;
