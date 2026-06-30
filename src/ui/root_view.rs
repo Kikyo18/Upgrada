@@ -11,7 +11,7 @@ use gpui_component::{
     input::{Input, InputState},
     notification::Notification,
     scroll::ScrollableElement,
-    select::{Select, SelectState},
+    select::SelectState,
     table::TableState,
     v_flex,
 };
@@ -479,10 +479,19 @@ pub struct AppView {
     pub(crate) pending_edit_idx: Option<usize>,
     // 设置页
     mirror_input: Entity<InputState>,
-    /// 设置页选「默认安装目录」的下拉（值为目录库条目的名称）。
-    default_dir_select: Entity<SelectState<Vec<SharedString>>>,
-    /// 设置页「时区」下拉（值为时区标签；index 0 = 跟随系统）。
-    timezone_select: Entity<SelectState<Vec<SharedString>>>,
+    /// 设置页「默认安装目录」自绘下拉的暂存选中目录名（None=未选/无目录）。
+    /// 与现有「点选暂存、保存按钮落盘」模型一致：点选项只改它，`save_settings` 时才写回 config。
+    default_dir_selected: Option<String>,
+    /// 「默认安装目录」自绘下拉是否展开。
+    default_dir_open: bool,
+    /// 「默认安装目录」下拉 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播。
+    default_dir_seq: usize,
+    /// 设置页「时区」自绘下拉的暂存选中索引（0=跟随系统，1.. 对应 `TIMEZONES[idx-1]`）。
+    timezone_sel_idx: usize,
+    /// 「时区」自绘下拉是否展开。
+    timezone_open: bool,
+    /// 「时区」下拉 chevron 旋转动画序号：每次 toggle +1，作为 `with_animation` id 触发重播。
+    timezone_seq: usize,
     // 库页面「新增目录」弹窗里的表单输入框
     lib_name_input: Entity<InputState>,
     lib_path_input: Entity<InputState>,
@@ -559,29 +568,23 @@ impl AppView {
         });
         let table_host = cx.new(|_| TableHost::new(table.clone()));
 
-        // 目录库的名称列表（设置页默认目录下拉用）+ 默认目录对应的初始选中项。
-        let dir_names: Vec<SharedString> = config
+        // 默认安装目录自绘下拉的初始选中目录名：按 config.default_install_dir 反查目录库名。
+        let default_dir_selected = config
             .install_dirs
             .iter()
-            .map(|d| SharedString::from(d.name.clone()))
-            .collect();
-        let default_slot = config
-            .install_dirs
-            .iter()
-            .position(|d| d.path == config.default_install_dir)
-            .map(IndexPath::new);
-        let default_dir_select = cx.new(|cx| SelectState::new(dir_names, default_slot, window, cx));
+            .find(|d| d.path == config.default_install_dir)
+            .map(|d| d.name.clone());
 
-        // 时区下拉：config.timezone == None → 选「跟随系统」(index 0)；否则按偏移定位。
-        let tz_slot = match config.timezone {
-            None => Some(IndexPath::new(0)),
+        // 时区自绘下拉的初始选中索引：config.timezone == None → 0（跟随系统）；
+        // 否则按偏移在 TIMEZONES 中定位（+1 让位给首项「跟随系统」），找不到回退 0。
+        let timezone_sel_idx = match config.timezone {
+            None => 0,
             Some(off) => TIMEZONES
                 .iter()
                 .position(|(o, _)| *o == off)
-                .map(|i| IndexPath::new(i + 1))
-                .or(Some(IndexPath::new(0))),
+                .map(|i| i + 1)
+                .unwrap_or(0),
         };
-        let timezone_select = cx.new(|cx| SelectState::new(timezone_items(), tz_slot, window, cx));
 
         let mirror_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("留空表示直接从 GitHub 下载");
@@ -730,21 +733,18 @@ impl AppView {
             .collect()
     }
 
-    /// 库变更（增/删）后，刷新设置页默认目录下拉的选项并尽量保留选中项。
-    fn refresh_dir_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let names = self.dir_names();
-        let default_name = self
+    /// 库变更（增/删/改）后，把默认目录下拉的暂存选中项与最新目录库对齐：
+    /// 自绘下拉的选项每帧从 `config.install_dirs` 实时渲染，故这里只需把暂存选中名
+    /// 重新按已保存的 `config.default_install_dir` 反查回填——目录被删/改名后自动归位，
+    /// 引用落空则清空。
+    fn refresh_dir_selects(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.default_dir_selected = self
             .config
             .install_dirs
             .iter()
             .find(|d| d.path == self.config.default_install_dir)
-            .map(|d| SharedString::from(d.name.clone()));
-        self.default_dir_select.update(cx, |s, cx| {
-            s.set_items(names, window, cx);
-            if let Some(n) = &default_name {
-                s.set_selected_value(n, window, cx);
-            }
-        });
+            .map(|d| d.name.clone());
+        cx.notify();
     }
 
     /// 在目录库里按名称查实际路径。
@@ -903,22 +903,15 @@ impl AppView {
 
     fn save_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let mirror = self.mirror_input.read(cx).value().trim().to_string();
-        // 默认目录来自下拉选中的目录库条目（名称 → 路径）。
+        // 默认目录来自自绘下拉的暂存选中目录名（名称 → 路径）。
         let default_dir = self
-            .default_dir_select
-            .read(cx)
-            .selected_value()
+            .default_dir_selected
+            .as_deref()
             .and_then(|name| self.dir_path_by_name(name));
 
-        // 时区：下拉首项（index 0）= 跟随系统（存 None）；其余按列表偏移存分钟值。
-        let items = timezone_items();
-        let tz_idx = self
-            .timezone_select
-            .read(cx)
-            .selected_value()
-            .and_then(|v| items.iter().position(|it| it == v));
-        self.config.timezone = match tz_idx {
-            Some(i) if i >= 1 => Some(TIMEZONES[i - 1].0),
+        // 时区：暂存索引 0 = 跟随系统（存 None）；其余按列表偏移存分钟值。
+        self.config.timezone = match self.timezone_sel_idx {
+            i if i >= 1 => Some(TIMEZONES[i - 1].0),
             _ => None,
         };
 
@@ -1003,6 +996,341 @@ impl AppView {
             );
         }
         row
+    }
+
+    // —— 设置页自绘下拉（my.html `.set-select`：触发器 + 浮层菜单，统一替代 gpui-component Select）——
+
+    /// 展开/收起「默认安装目录」下拉。打开它的同时收起时区下拉（同一时刻只展开一个），
+    /// chevron 序号 +1 触发旋转重播。
+    fn toggle_default_dir(&mut self, cx: &mut Context<Self>) {
+        self.default_dir_open = !self.default_dir_open;
+        self.default_dir_seq += 1;
+        if self.default_dir_open {
+            self.timezone_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 暂存「默认安装目录」选中项（点选即收起；落盘仍由「保存设置」统一触发）。
+    fn select_default_dir(&mut self, name: String, cx: &mut Context<Self>) {
+        self.default_dir_selected = Some(name);
+        self.default_dir_open = false;
+        self.default_dir_seq += 1;
+        cx.notify();
+    }
+
+    /// 展开/收起「时区」下拉。打开它的同时收起目录下拉。
+    fn toggle_timezone(&mut self, cx: &mut Context<Self>) {
+        self.timezone_open = !self.timezone_open;
+        self.timezone_seq += 1;
+        if self.timezone_open {
+            self.default_dir_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 暂存「时区」选中索引（0=跟随系统；点选即收起；落盘由「保存设置」触发）。
+    fn select_timezone(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.timezone_sel_idx = idx;
+        self.timezone_open = false;
+        self.timezone_seq += 1;
+        cx.notify();
+    }
+
+    /// 自绘下拉触发器（my.html `.set-trigger`）：前导图标 + 主名（占位时 faint）+ 旋转 chevron。
+    /// `open` 态描边走 ring + ring 软光圈，对齐 `.set-trigger.open`。
+    fn set_trigger(
+        &self,
+        icon_path: &'static str,
+        name: impl Into<SharedString>,
+        is_placeholder: bool,
+        open: bool,
+        chev: (&'static str, usize),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (chev_key, chev_seq) = chev;
+        let theme = cx.theme();
+        let name_color = if is_placeholder {
+            style::faint(theme)
+        } else {
+            theme.foreground
+        };
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .px(px(11.))
+            .py(px(8.))
+            .rounded(theme.radius)
+            .bg(theme.background)
+            .border_1()
+            .text_size(px(style::font::PX_12_5))
+            .cursor_pointer()
+            .map(|b| {
+                if open {
+                    b.border_color(theme.ring)
+                        .shadow(vec![BoxShadow {
+                            color: theme.ring.opacity(0.18),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(3.),
+                        }])
+                } else {
+                    b.border_color(theme.border)
+                        .hover(|s| s.border_color(theme.muted_foreground))
+                }
+            })
+            .child(
+                Icon::empty()
+                    .path(icon_path)
+                    .size(px(style::dims::ICON_SM))
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(name_color)
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(name.into()),
+            )
+            .child(chev_rotating(
+                chev_key,
+                chev_seq,
+                open,
+                theme.muted_foreground,
+            ))
+    }
+
+    /// 自绘下拉单个选项（my.html `.set-opt`）：18px 勾选列 + 主名/副说明两行。
+    /// 选中项左侧显示 success 勾，hover 走 secondary 底。
+    fn set_option(
+        &self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        sub: impl Into<SharedString>,
+        selected: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .id(id.into())
+            .w_full()
+            .items_center()
+            .gap(px(9.))
+            .px(px(9.))
+            .py(px(8.))
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.secondary))
+            .child(
+                // 18px 勾选列（对齐 my.html grid 首列）。
+                div()
+                    .w(px(style::ctxmenu::LEAD_W))
+                    .flex_shrink_0()
+                    .when(selected, |this| {
+                        this.child(
+                            Icon::empty()
+                                .path("icons/check.svg")
+                                .size(px(style::dims::ICON_XS))
+                                .text_color(theme.success),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(style::font::PX_12_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(name.into()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(style::font::PX_10))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(style::faint(theme))
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(sub.into()),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| on_click(this, window, cx)))
+            .into_any_element()
+    }
+
+    /// 自绘下拉浮层外壳（my.html `.set-menu`）：绝对定位贴触发器下方、popover 底 + 圆角 + 阴影，
+    /// 内部最高 220px 滚动。`seq` 作为 spring 进场动画 id（每次展开重播，从上方收敛滑入，
+    /// 对齐 exe 下拉：浮层只滑入、不做 opacity，避免不透明浮层与浅底混合褪色）。
+    fn set_menu(
+        &self,
+        seq: usize,
+        anim_key: &'static str,
+        items: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let popover = theme.popover;
+        let border = theme.border;
+        div()
+            .absolute()
+            .top_full()
+            .left_0()
+            .right_0()
+            .bg(popover)
+            .rounded(px(style::radius::LG))
+            .border_1()
+            .border_color(border)
+            .shadow_lg()
+            .child(
+                v_flex()
+                    .id(anim_key)
+                    .p(px(5.))
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .children(items),
+            )
+            .with_animation(
+                (anim_key, seq),
+                Animation::new(style::motion::dur::DROPDOWN)
+                    .with_easing(style::motion::ease_primary()),
+                |this, delta| {
+                    // 菜单已 absolute + top_full 定位，animator 不写 .top（会覆盖定位）；
+                    // 位移用 mt：基线 6px 再叠加 spring 收敛位移，overshoot 自然回弹。
+                    let s = style::motion::spring_value(delta);
+                    this.mt(px(6.0 + (1.0 - s) * -style::motion::offset::DROPDOWN))
+                },
+            )
+            .into_any_element()
+    }
+
+    /// 自绘「默认安装目录」下拉（my.html 默认目录 `.set-select`）。
+    /// 值=目录库条目名，副说明=该目录的实际路径；触发器前导用 folder 图标。
+    fn render_default_dir_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 暂存选中目录名（保存时才落 config）；为空时显示占位。
+        let selected = self.default_dir_selected.clone();
+        let trigger_name = selected
+            .clone()
+            .unwrap_or_else(|| "选择默认目录".to_string());
+        let is_placeholder = selected.is_none();
+
+        let menu = if self.default_dir_open {
+            let items: Vec<AnyElement> = self
+                .config
+                .install_dirs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let name = d.name.clone();
+                    let is_sel = selected.as_deref() == Some(name.as_str());
+                    let name_for_click = name.clone();
+                    self.set_option(
+                        ("dir-opt", i),
+                        name.clone(),
+                        d.path.display().to_string(),
+                        is_sel,
+                        move |this, _w, cx| this.select_default_dir(name_for_click.clone(), cx),
+                        cx,
+                    )
+                })
+                .collect();
+            Some(self.set_menu(self.default_dir_seq, "dir-menu", items, cx))
+        } else {
+            None
+        };
+
+        div()
+            .w(px(style::dims::SETTINGS_SELECT_W))
+            .relative()
+            .child(
+                self.set_trigger(
+                    "icons/folder.svg",
+                    trigger_name,
+                    is_placeholder,
+                    self.default_dir_open,
+                    ("chev-dir", self.default_dir_seq),
+                    cx,
+                )
+                .id("dir-trigger")
+                .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_default_dir(cx))),
+            )
+            .children(menu)
+    }
+
+    /// 自绘「时区」下拉（my.html 时区 `.set-select`）：首项「跟随系统（探测偏移）」，
+    /// 其后接一条分隔线，再列全部 `UTC±HH:MM 区域` 档；触发器前导用 clock 图标。
+    fn render_timezone_select(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sel = self.timezone_sel_idx;
+        let follow_label = follow_system_label();
+        // 触发器显示当前选中项的主名。
+        let trigger_name = if sel == 0 {
+            follow_label.clone()
+        } else {
+            crate::core::timefmt::offset_label(TIMEZONES[sel - 1].0)
+        };
+
+        let menu = if self.timezone_open {
+            let divider_color = cx.theme().table_row_border;
+            let mut items: Vec<AnyElement> = Vec::with_capacity(TIMEZONES.len() + 2);
+            // 首项：跟随系统（副说明=自动检测系统时区）。
+            items.push(self.set_option(
+                ("tz-opt", 0usize),
+                follow_label.clone(),
+                "自动检测系统时区",
+                sel == 0,
+                move |this, _w, cx| this.select_timezone(0, cx),
+                cx,
+            ));
+            // 分隔线（my.html `.set-divider`）：跟随系统与手动档之间。
+            items.push(
+                div()
+                    .h(px(1.))
+                    .mx(px(7.))
+                    .my(px(5.))
+                    .bg(divider_color)
+                    .into_any_element(),
+            );
+            // 全部手动时区档。
+            for (i, (off, region)) in TIMEZONES.iter().enumerate() {
+                let idx = i + 1;
+                items.push(self.set_option(
+                    ("tz-opt", idx),
+                    crate::core::timefmt::offset_label(*off),
+                    *region,
+                    sel == idx,
+                    move |this, _w, cx| this.select_timezone(idx, cx),
+                    cx,
+                ));
+            }
+            Some(self.set_menu(self.timezone_seq, "tz-menu", items, cx))
+        } else {
+            None
+        };
+
+        div()
+            .w(px(style::dims::SETTINGS_SELECT_W))
+            .relative()
+            .child(
+                self.set_trigger(
+                    "icons/clock.svg",
+                    trigger_name,
+                    false,
+                    self.timezone_open,
+                    ("chev-tz", self.timezone_seq),
+                    cx,
+                )
+                .id("tz-trigger")
+                .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_timezone(cx))),
+            )
+            .children(menu)
     }
 
     /// 重新探测平台并写回配置（关于页按钮；Q6：连微架构一起刷）。
@@ -2882,15 +3210,10 @@ impl AppView {
                             .child("（暂无目录，请先到「库」页面添加）")
                             .into_any_element()
                     } else {
-                        div()
-                            .w(px(style::dims::SETTINGS_SELECT_W))
-                            .child(
-                                Select::new(&self.default_dir_select).placeholder("选择默认目录"),
-                            )
-                            .into_any_element()
+                        self.render_default_dir_select(cx).into_any_element()
                     }),
             )
-            // 时区 section（280px 选择器；my.html `.set-select`）。
+            // 时区 section（自绘 set-select；my.html `.set-select`，「跟随系统」后接分隔线）。
             .child(
                 page_section()
                     .child(sec_h("时区"))
@@ -2898,11 +3221,7 @@ impl AppView {
                         "「探测时间」等绝对时间按此时区显示；只影响展示，不影响检查逻辑。默认跟随系统。",
                         muted,
                     ))
-                    .child(
-                        div()
-                            .w(px(style::dims::SETTINGS_SELECT_W))
-                            .child(Select::new(&self.timezone_select).placeholder("选择时区")),
-                    ),
+                    .child(self.render_timezone_select(cx)),
             )
             // 侧栏角标样式 section（esrc 段控，点击即时切换并持久化）。
             .child(
