@@ -116,7 +116,10 @@ fn main() {
             };
 
             cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| AppView::new(config, config_path, window, cx));
+                // 配置单写者：全应用唯一持有 AppConfig + 落盘点（串行化写，根治丢更新竞态）。
+                // AppView / 表格 delegate / 后台任务都经它改配置，不再各自 load-modify-save。
+                let store = cx.new(|_| crate::ui::config_store::ConfigStore::new(config, config_path));
+                let view = cx.new(|cx| AppView::new(store, window, cx));
                 // 窗口的第一层必须是 Root。
                 cx.new(|cx| Root::new(view, window, cx))
             })

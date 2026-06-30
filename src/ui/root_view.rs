@@ -9,7 +9,6 @@ use gpui_component::{
     description_list::{DescriptionItem, DescriptionList},
     h_flex,
     input::{Input, InputState},
-    notification::Notification,
     scroll::ScrollableElement,
     select::SelectState,
     table::TableState,
@@ -17,7 +16,7 @@ use gpui_component::{
 };
 
 use crate::core::{
-    config, github, local_probe,
+    github, local_probe,
     models::{InstallDir, TrackedTool},
     platform,
 };
@@ -71,8 +70,6 @@ pub struct ToastMsg {
 
 /// toast 在屏停留时长（my.html 未规定；取与 gpui-component notification 默认量级一致的 2.5s）。
 const TOAST_DWELL: Duration = Duration::from_millis(2500);
-/// 窗口尺寸落盘防抖时长：resize 停手 500ms 后才真正写一次盘（拖动期每帧都回调）。
-const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 自绘标题栏高度。所有“避开标题栏命中区”的模态遮罩都必须引用同一高度，避免视觉和 hitbox 脱节。
 const TITLE_BAR_H: f32 = 34.;
 
@@ -437,9 +434,11 @@ impl Page {
 const NAV_STRIDE: f32 = style::dims::NAV_ITEM_H + style::dims::NAV_GAP;
 
 pub struct AppView {
+    /// 渲染用的**只读缓存**——权威配置在 `config_store`。所有写都经 store；store 变更经
+    /// `cx.observe` 把最新快照同步回这里。AppView 自身**绝不**直接 `config::save`（单写者）。
     config: crate::core::models::AppConfig,
-    /// 配置文件路径（exe 同目录，入口算一次）。
-    config_path: PathBuf,
+    /// 配置单写者句柄：全应用唯一的 `AppConfig` 所有者与落盘串行点。
+    config_store: Entity<crate::ui::config_store::ConfigStore>,
     current_page: Page,
     /// 高亮 pill 滑动的「起点页」：切页时记下旧页，pill 从这里动画到 `current_page`。
     nav_anim_from: Page,
@@ -505,37 +504,36 @@ pub struct AppView {
     /// 实现「整卡 opacity 淡入 + 色块同步融色」二者并存而不分层（见 `modal_visual` 注释）。
     /// 瞬态渲染态，故不参与持久化；非模态期间值无意义（默认 1.0=本色）。
     modal_fill: f32,
-    /// 窗口尺寸落盘的防抖世代号：每次 resize 回调 +1，延时 task 到点比对，仅最后一次真正写盘。
-    win_save_gen: u64,
 }
 
 impl AppView {
-    /// 构造主视图。`config`/`config_path` 由入口（`main`）算好传入——窗口尺寸要在开窗时
-    /// 就用上 `config.window_size`，故配置加载提前到了 `main`，这里不再自行 `config::load`。
+    /// 构造主视图。`store` 由入口（`main`）创建并持有权威配置——窗口尺寸要在开窗时就用上
+    /// `config.window_size`，故配置加载在 `main` 完成、包进 store 传入。AppView 持只读缓存 +
+    /// store 句柄；启动期的候选刷新 / 平台探测经 store 提交，落盘由 store 串行化。
     pub fn new(
-        mut config: crate::core::models::AppConfig,
-        config_path: PathBuf,
+        store: Entity<crate::ui::config_store::ConfigStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        log::info!("从配置加载了 {} 个工具", config.tools.len());
-
-        // 启动时只做零副作用候选刷新：目录多 exe 时不自动选择、不执行任何目标程序。
-        for tool in &mut config.tools {
-            if tool.exes.is_empty() && tool.install_dir.exists() {
-                local_probe::refresh_candidates(tool);
-            }
-        }
-
-        // 首次缺失则探测平台并写回（Q6：首次缺失才探测）。
-        if config.platform.is_none() {
-            let profile = platform::detect();
-            log::info!("首次运行，已探测平台：{profile:?}");
-            config.platform = Some(profile);
-            if let Err(e) = config::save(&config, &config_path) {
-                log::error!("写入平台信息失败: {e:#}");
-            }
-        }
+        // 启动期一次性变更（候选刷新 + 首次平台探测）经 store 提交，拿回最新快照作缓存。
+        let config = store.update(cx, |s, cx| {
+            s.update(cx, |cfg| {
+                log::info!("从配置加载了 {} 个工具", cfg.tools.len());
+                // 启动时只做零副作用候选刷新：目录多 exe 时不自动选择、不执行任何目标程序。
+                for tool in &mut cfg.tools {
+                    if tool.exes.is_empty() && tool.install_dir.exists() {
+                        local_probe::refresh_candidates(tool);
+                    }
+                }
+                // 首次缺失则探测平台并写回（Q6：首次缺失才探测）。
+                if cfg.platform.is_none() {
+                    let profile = platform::detect();
+                    log::info!("首次运行，已探测平台：{profile:?}");
+                    cfg.platform = Some(profile);
+                }
+            });
+            s.config().clone()
+        });
 
         // 应用持久化的主题偏好（None 跟随系统默认；light/dark 两套配色已在 main 启动时填好）。
         match config.theme.as_deref() {
@@ -550,7 +548,7 @@ impl AppView {
             _ => {}
         }
 
-        let mut delegate = ToolTableDelegate::new(config_path.clone());
+        let mut delegate = ToolTableDelegate::new();
         for tool in &config.tools {
             delegate.rows.push(ToolRow::new(tool.clone()));
         }
@@ -560,6 +558,8 @@ impl AppView {
         // 而表在 delegate 之后才建，故在此（表建好后）按行同序回填 `cards`。
         let weak = table.downgrade();
         table.update(cx, |t, cx| {
+            // 回填配置单写者句柄：后台检查/更新/探测的配置写入都经它串行落盘。
+            t.delegate_mut().set_config_store(store.clone());
             for ix in 0..t.delegate().rows.len() {
                 let tool = t.delegate().rows[ix].tool.clone();
                 let card = cx.new(|_| ToolCard::new(weak.clone(), ix, tool));
@@ -620,21 +620,27 @@ impl AppView {
             cx.new(|cx| SelectState::new(kind_names.clone(), Some(IndexPath::new(0)), window, cx));
 
         // 监听窗口缩放：仅在「窗口化」状态记尺寸（最大化/全屏跳过，保留上次窗口化尺寸），
-        // 变化时走防抖落盘——resize 拖动每帧都回调，绝不能每帧 config::save。
+        // 经 store 防抖落盘（store 内部按高频源延时合并；resize 拖动每帧都回调，绝不能每帧写盘）。
         cx.observe_window_bounds(window, |this, window, cx| {
             if let WindowBounds::Windowed(b) = window.window_bounds() {
                 let next = (f32::from(b.size.width), f32::from(b.size.height));
-                if this.config.window_size != Some(next) {
-                    this.config.window_size = Some(next);
-                    this.schedule_window_size_save(cx);
-                }
+                this.config_store
+                    .update(cx, |s, cx| s.set_window_size(Some(next), cx));
             }
+        })
+        .detach();
+
+        // store 变更（含后台任务回写）→ 把最新快照同步回只读缓存并重渲染。
+        // 这是 AppView.config 的唯一更新来源；AppView 自身不直接改它（除瞬态 UI 态）。
+        cx.observe(&store, |this, store, cx| {
+            this.config = store.read(cx).config().clone();
+            cx.notify();
         })
         .detach();
 
         Self {
             config,
-            config_path,
+            config_store: store,
             current_page: Page::Tools,
             nav_anim_from: Page::Tools,
             nav_anim_seq: 0,
@@ -668,28 +674,23 @@ impl AppView {
             toast: None,
             toast_seq: 0,
             modal_fill: 1.0,
-            win_save_gen: 0,
         }
     }
 
-    /// 防抖落盘窗口尺寸：每次 resize 回调 +1 世代号并起一个延时 task，到点比对——
-    /// 期间又有 resize（世代号被顶替）则本次作废，停手 `WINDOW_SAVE_DEBOUNCE` 后才真正写一次盘。
-    /// 与主题/时区等共用 `config::save`，无新依赖；窗口尺寸纯 UI 状态，不进 e2e/检查路径。
-    fn schedule_window_size_save(&mut self, cx: &mut Context<Self>) {
-        self.win_save_gen = self.win_save_gen.wrapping_add(1);
-        let my_gen = self.win_save_gen;
-        cx.spawn(async move |this, cx| {
-            smol::Timer::after(WINDOW_SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |app, _| {
-                if app.win_save_gen != my_gen {
-                    return; // 期间又 resize 了，留给最后一次保存。
-                }
-                if let Err(e) = config::save(&app.config, &app.config_path) {
-                    log::error!("保存窗口尺寸失败: {e:#}");
-                }
-            });
-        })
-        .detach();
+    /// 经 store 就地改配置并**同步**把最新快照刷回只读缓存。
+    ///
+    /// store 的 `observe` 回调是异步的（下一帧才同步缓存），但同步方法里改完往往要立刻读改后的值，
+    /// 故这里改完即时回灌一次 `self.config`，保证「改完马上读」一致。落盘仍由 store 串行化。
+    fn mutate_config<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::core::models::AppConfig) -> R,
+    ) -> R {
+        let r = self
+            .config_store
+            .update(cx, |s, cx| s.update(cx, f));
+        self.config = self.config_store.read(cx).config().clone();
+        r
     }
 
     /// 推送一条底部居中 toast（取代 `push_notification`；E-027）。
@@ -800,35 +801,31 @@ impl AppView {
             return;
         }
         let new_path = PathBuf::from(&path);
+        let dir_edit_idx = self.dir_edit_idx;
 
-        match self.dir_edit_idx {
-            Some(i) if i < self.config.install_dirs.len() => {
+        self.mutate_config(cx, |cfg| match dir_edit_idx {
+            Some(i) if i < cfg.install_dirs.len() => {
                 // 就地编辑：若旧 path 正是当前默认目录，改后让默认目录跟随到新 path，
                 // 避免默认目录引用落空（refresh_dir_selects 按 path 匹配选中项）。
-                let old_path = self.config.install_dirs[i].path.clone();
-                if self.config.default_install_dir == old_path {
-                    self.config.default_install_dir = new_path.clone();
+                let old_path = cfg.install_dirs[i].path.clone();
+                if cfg.default_install_dir == old_path {
+                    cfg.default_install_dir = new_path.clone();
                 }
-                let d = &mut self.config.install_dirs[i];
+                let d = &mut cfg.install_dirs[i];
                 d.name = name.clone();
                 d.path = new_path;
                 d.description = description;
             }
             _ => {
                 // 添加。
-                self.config.install_dirs.push(InstallDir {
+                cfg.install_dirs.push(InstallDir {
                     name: name.clone(),
                     path: new_path,
                     description,
                 });
             }
-        }
+        });
 
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存配置失败: {e:#}");
-            self.push_toast(format!("保存失败: {e}"), ToastKind::Error, cx);
-            return;
-        }
         self.refresh_dir_selects(window, cx);
         self.request_close_edit_modal(cx);
         self.push_toast(format!("已保存：{name}"), ToastKind::Success, cx);
@@ -849,10 +846,9 @@ impl AppView {
         if ix >= self.config.install_dirs.len() {
             return;
         }
-        self.config.install_dirs.remove(ix);
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存配置失败: {e:#}");
-        }
+        self.mutate_config(cx, |cfg| {
+            cfg.install_dirs.remove(ix);
+        });
         self.refresh_dir_selects(window, cx);
         cx.notify();
     }
@@ -894,10 +890,8 @@ impl AppView {
             ThemeMode::Light
         };
         Theme::change(mode, Some(window), cx);
-        self.config.theme = Some(if to_dark { "dark" } else { "light" }.to_string());
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存主题偏好失败: {e:#}");
-        }
+        let theme_pref = if to_dark { "dark" } else { "light" }.to_string();
+        self.mutate_config(cx, |cfg| cfg.theme = Some(theme_pref));
         cx.notify();
     }
 
@@ -910,34 +904,28 @@ impl AppView {
             .and_then(|name| self.dir_path_by_name(name));
 
         // 时区：暂存索引 0 = 跟随系统（存 None）；其余按列表偏移存分钟值。
-        self.config.timezone = match self.timezone_sel_idx {
+        let timezone = match self.timezone_sel_idx {
             i if i >= 1 => Some(TIMEZONES[i - 1].0),
             _ => None,
         };
+        let mirror_prefix = if mirror.is_empty() { None } else { Some(mirror) };
 
-        self.config.mirror_prefix = if mirror.is_empty() {
-            None
-        } else {
-            Some(mirror)
-        };
-        if let Some(dir) = default_dir {
-            self.config.default_install_dir = dir;
-        }
-
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存设置失败: {e:#}");
-        } else {
-            log::info!("设置已保存");
-        }
+        // 三项一次性提交（store 内部合并为一次落盘）。
+        self.mutate_config(cx, |cfg| {
+            cfg.timezone = timezone;
+            cfg.mirror_prefix = mirror_prefix;
+            if let Some(dir) = default_dir {
+                cfg.default_install_dir = dir;
+            }
+        });
+        log::info!("设置已保存");
         cx.notify();
     }
 
     /// 设置侧栏角标外形并立即持久化（段控点击即生效，实时预览）。
     fn set_badge_style(&mut self, style: &str, cx: &mut Context<Self>) {
-        self.config.badge_style = Some(style.to_string());
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存角标样式失败: {e:#}");
-        }
+        let style = style.to_string();
+        self.mutate_config(cx, |cfg| cfg.badge_style = Some(style));
         cx.notify();
     }
 
@@ -1337,10 +1325,7 @@ impl AppView {
     fn redetect_platform(&mut self, cx: &mut Context<Self>) {
         let profile = platform::detect();
         log::info!("已重新探测平台：{profile:?}");
-        self.config.platform = Some(profile);
-        if let Err(e) = config::save(&self.config, &self.config_path) {
-            log::error!("保存平台信息失败: {e:#}");
-        }
+        self.mutate_config(cx, |cfg| cfg.platform = Some(profile));
         cx.notify();
     }
 
@@ -2532,7 +2517,6 @@ impl AppView {
         if let Some(entry) = self.edit_entry_selected.clone() {
             tool.entry = Some(entry);
         }
-        let config_path = self.config_path.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || {
@@ -2549,28 +2533,20 @@ impl AppView {
                         .as_ref()
                         .map(|probe| probe.version.clone())
                         .unwrap_or_else(|| "未知".to_string());
-                    let save_tool = tool.clone();
                     let _ = this.update(cx, |app, cx| {
-                        if let Some(slot) = app.config.tools.get_mut(idx) {
-                            *slot = tool.clone();
-                        }
+                        // 经单写者 upsert（串行落盘）+ 同步只读缓存。
+                        app.mutate_config(cx, |cfg| {
+                            if let Some(slot) = cfg.tools.get_mut(idx) {
+                                *slot = tool.clone();
+                            }
+                        });
                         app.sync_table_tool(idx, tool, cx);
-                        cx.notify();
-                    });
-                    let _ = smol::unblock(move || {
-                        let mut cfg = config::load(&config_path).unwrap_or_default();
-                        if let Some(slot) = cfg.tools.get_mut(idx) {
-                            *slot = save_tool;
-                        }
-                        config::save(&cfg, &config_path)
-                    })
-                    .await;
-                    let _ = this.update(cx, |app, cx| {
                         app.push_toast(
                             format!("{name} 本地版本：{version}"),
                             ToastKind::Success,
                             cx,
-                        )
+                        );
+                        cx.notify();
                     });
                 }
                 Err(e) => {
@@ -2584,7 +2560,7 @@ impl AppView {
     }
 
     /// 保存编辑表单。
-    fn save_edit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_edit_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let name = self.edit_name_input.read(cx).value().trim().to_string();
         let dir = self.edit_dir_input.read(cx).value().trim().to_string();
         let repo_url = self.edit_repo_input.read(cx).value().trim().to_string();
@@ -2621,30 +2597,35 @@ impl AppView {
         if let Some(idx) = self.edit_tool_idx {
             // 编辑现有工具：目录不变时保留探测状态；目录改变时本地锚点已变，
             // 清掉所有与旧目录绑定的版本记录（tag/version/probe/检查时间）并重扫候选（D-002）。
-            let mut dir_changed = false;
-            if let Some(existing) = self.config.tools.get_mut(idx) {
-                let old_dir = existing.install_dir.clone();
-                existing.name = name.clone();
-                existing.install_dir = std::path::PathBuf::from(dir.clone());
-                existing.source = source;
-                existing.asset_pattern = asset_pattern;
-                if existing.install_dir != old_dir {
-                    dir_changed = true;
-                    existing.probe = None;
-                    existing.current_version = None;
-                    existing.current_tag = None;
-                    existing.last_checked = None;
-                    existing.ignored_tag = None;
-                    existing.entry = None;
-                    local_probe::refresh_candidates(existing);
-                } else if let Some(entry) = self.edit_entry_selected.clone() {
-                    existing.entry = Some(entry);
-                }
+            let staged_entry = self.edit_entry_selected.clone();
+            let (updated, dir_changed) = self.mutate_config(cx, |cfg| {
+                let mut dir_changed = false;
+                let updated = cfg.tools.get_mut(idx).map(|existing| {
+                    let old_dir = existing.install_dir.clone();
+                    existing.name = name.clone();
+                    existing.install_dir = std::path::PathBuf::from(dir.clone());
+                    existing.source = source;
+                    existing.asset_pattern = asset_pattern;
+                    if existing.install_dir != old_dir {
+                        dir_changed = true;
+                        existing.probe = None;
+                        existing.current_version = None;
+                        existing.current_tag = None;
+                        existing.last_checked = None;
+                        existing.ignored_tag = None;
+                        existing.entry = None;
+                        local_probe::refresh_candidates(existing);
+                    } else if let Some(entry) = staged_entry {
+                        existing.entry = Some(entry);
+                    }
+                    log::info!("更新工具：{}", existing.name);
+                    existing.clone()
+                });
+                (updated, dir_changed)
+            });
 
-                log::info!("更新工具：{}", existing.name);
-
-                // 同步更新表格与卡片快照。
-                let updated = existing.clone();
+            // 同步更新表格与卡片快照。
+            if let Some(updated) = updated {
                 self.sync_table_tool(idx, updated, cx);
             }
             // 目录变更：把该行运行态也清回 Idle，避免「版本/状态/上次检查」仍显示旧目录信息。
@@ -2674,7 +2655,8 @@ impl AppView {
             };
             local_probe::refresh_candidates(&mut tool);
 
-            self.config.tools.push(tool.clone());
+            let pushed = tool.clone();
+            self.mutate_config(cx, |cfg| cfg.tools.push(pushed));
             log::info!("添加工具：{}", tool.name);
 
             // 添加到表格
@@ -2687,13 +2669,6 @@ impl AppView {
                 let card = cx.new(|_| ToolCard::new(weak.clone(), row_idx, tool.clone()));
                 t.delegate_mut().cards.push(card);
             });
-        }
-
-        // 保存配置到文件
-        if let Err(e) = crate::core::config::save(&self.config, &self.config_path) {
-            log::error!("保存配置失败：{}", e);
-            window.push_notification(Notification::error(format!("保存失败: {}", e)), cx);
-            return;
         }
 
         self.request_close_edit_modal(cx);

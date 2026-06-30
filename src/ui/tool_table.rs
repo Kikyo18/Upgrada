@@ -13,7 +13,7 @@ use gpui_component::{
 
 use crate::core::models::{ReleaseInfo, TrackedTool, UpdateSource};
 use crate::core::{
-    config, downloader, extractor, github, local_probe, release_notes, source, timefmt, version,
+    downloader, extractor, github, local_probe, release_notes, source, timefmt, version,
 };
 use crate::ui::btn::btn;
 use crate::ui::root_view::{AppView, ToastKind};
@@ -103,8 +103,6 @@ pub struct ToolTableDelegate {
     /// `TableState<D>` 仍要求 delegate 暴露列元数据；当前视觉表格已由 `render_table`
     /// 自绘，这里只作为 trait shim，宽度从 `style::table::COL_W` 构造，避免旧宽度另起真相源。
     columns: Vec<Column>,
-    /// 配置文件路径（入口算好后传入），后台持久化时用。
-    config_path: PathBuf,
     /// 待处理的编辑行索引（用于从右键菜单传递到 AppView）
     pub(crate) pending_edit_idx: Option<usize>,
     /// 当前打开的 ⋯ 弹卡所在行。自绘浮层（弃 gpui-component Popover）后，开关全由本字段控制：
@@ -138,6 +136,9 @@ pub struct ToolTableDelegate {
     /// 上提 toast 用的 AppView 弱引用（与 `cards` 同款「建表后回填」，见 `AppView::new`）。
     /// 反馈统一走 AppView 的底部居中 toast（E-027），故表内动作经此触达。None=尚未回填。
     pub(crate) app: Option<WeakEntity<AppView>>,
+    /// 配置单写者句柄（建表后回填）。后台检查/更新/探测的所有配置写入都经它串行落盘，
+    /// 取代旧的 `config_path` 各自 `load→改→save`（根治与主线程写的丢更新竞态）。None=尚未回填。
+    pub(crate) config_store: Option<Entity<crate::ui::config_store::ConfigStore>>,
 }
 
 /// 单列 grip pill 的逐帧动画状态。
@@ -234,12 +235,11 @@ fn build_table_columns() -> Vec<Column> {
 }
 
 impl ToolTableDelegate {
-    pub fn new(config_path: PathBuf) -> Self {
+    pub fn new() -> Self {
         Self {
             rows: Vec::new(),
             cards: Vec::new(),
             columns: build_table_columns(),
-            config_path,
             pending_edit_idx: None,
             active_popover_row: None,
             kebab_bounds: std::collections::HashMap::new(),
@@ -250,12 +250,18 @@ impl ToolTableDelegate {
             hovered_col: None,
             grip_anim: vec![GripAnim::idle(); 6],
             app: None,
+            config_store: None,
         }
     }
 
     /// 回填 AppView 弱引用（建表后由 `AppView::new` 调用），让管线/右键动作能上报 toast。
     pub fn set_app(&mut self, app: WeakEntity<AppView>) {
         self.app = Some(app);
+    }
+
+    /// 回填配置单写者句柄（建表后由 `AppView::new` 调用）。
+    pub fn set_config_store(&mut self, store: Entity<crate::ui::config_store::ConfigStore>) {
+        self.config_store = Some(store);
     }
 
     /// 对所有行做一次「仅检查」。
@@ -461,13 +467,12 @@ impl ToolTableDelegate {
         row.tool.ignored_tag = Some(tag.clone());
         row.status = ToolStatus::UpToDate;
         let save_tool = row.tool.clone();
-        let config_path = self.config_path.clone();
         self.sync_card(row_ix, cx);
+        // 经单写者 upsert（串行落盘），不再各自 load-modify-save。
+        if let Some(store) = self.config_store.clone() {
+            store.update(cx, |s, cx| s.upsert_tool(save_tool, cx));
+        }
         cx.notify();
-        cx.spawn(async move |_this, _cx| {
-            persist_tool_snapshot(config_path, save_tool).await;
-        })
-        .detach();
     }
 
     /// 从列表移除一行：删表格行 + 对应卡，重排后续卡的 `row_ix`，再从配置删除并保存。
@@ -495,20 +500,12 @@ impl ToolTableDelegate {
         self.kebab_bounds.clear();
         cx.notify();
 
-        // 从配置删除并保存（按源身份 + 安装目录匹配，与持久化快照同口径）。
+        // 从配置删除（按源身份 + 安装目录匹配，与 upsert 同口径），经单写者串行落盘。
         let source = removed.tool.source.clone();
         let install_dir = removed.tool.install_dir.clone();
-        let config_path = self.config_path.clone();
-        cx.spawn(async move |_this, _cx| {
-            let _ = smol::unblock(move || {
-                let mut cfg = config::load(&config_path).unwrap_or_default();
-                cfg.tools
-                    .retain(|t| !(t.source == source && t.install_dir == install_dir));
-                config::save(&cfg, &config_path)
-            })
-            .await;
-        })
-        .detach();
+        if let Some(store) = self.config_store.clone() {
+            store.update(cx, |s, cx| s.remove_tool(&source, &install_dir, cx));
+        }
     }
 
     /// 对某一行执行本地版本探测，并写回表格、卡片和配置。
@@ -523,7 +520,6 @@ impl ToolTableDelegate {
         };
         let mut tool = row.tool.clone();
         let slug = tool.display_name();
-        let config_path = self.config_path.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || {
@@ -539,15 +535,17 @@ impl ToolTableDelegate {
                         .as_ref()
                         .map(|probe| probe.version.clone())
                         .unwrap_or_else(|| "未知".to_string());
-                    let save_tool = tool.clone();
                     let _ = this.update(cx, |table, cx| {
                         if let Some(row) = table.delegate_mut().rows.get_mut(row_ix) {
-                            row.tool = tool;
+                            row.tool = tool.clone();
                         }
                         table.delegate_mut().sync_card(row_ix, cx);
+                        // 经单写者 upsert 整条快照（probe/version/exes/entry 都在内），串行落盘。
+                        if let Some(store) = table.delegate().config_store.clone() {
+                            store.update(cx, |s, cx| s.upsert_tool(tool.clone(), cx));
+                        }
                         cx.notify();
                     });
-                    persist_tool_snapshot(config_path, save_tool).await;
                     push_note(
                         &this,
                         cx,
@@ -607,7 +605,6 @@ impl ToolTableDelegate {
         let pattern = row.tool.asset_pattern.clone();
         let current = row.tool.current_version.clone();
         let ignored = row.tool.ignored_tag.clone();
-        let config_path = self.config_path.clone();
 
         row.status = ToolStatus::Checking;
         cx.notify();
@@ -624,7 +621,6 @@ impl ToolTableDelegate {
                 pattern,
                 current,
                 ignored,
-                config_path,
                 target,
             )
             .await;
@@ -1833,53 +1829,6 @@ fn push_note(
     });
 }
 
-/// 持久化某工具的版本/检查时间（后台 load→改→save，按 source + install_dir 定位）。
-async fn persist(
-    config_path: PathBuf,
-    source: UpdateSource,
-    install_dir: PathBuf,
-    tag: Option<String>,
-    ver: Option<String>,
-    checked: Option<String>,
-) {
-    let _ = smol::unblock(move || {
-        let mut cfg = config::load(&config_path).unwrap_or_default();
-        if let Some(t) = cfg
-            .tools
-            .iter_mut()
-            .find(|t| t.source == source && t.install_dir == install_dir)
-        {
-            if tag.is_some() {
-                t.current_tag = tag;
-            }
-            if ver.is_some() {
-                t.current_version = ver;
-            }
-            if checked.is_some() {
-                t.last_checked = checked;
-            }
-        }
-        config::save(&cfg, &config_path)
-    })
-    .await;
-}
-
-/// 持久化整条工具快照（本地探测会更新 probe/current_version/exes/entry）。
-async fn persist_tool_snapshot(config_path: PathBuf, tool: TrackedTool) {
-    let _ = smol::unblock(move || {
-        let mut cfg = config::load(&config_path).unwrap_or_default();
-        if let Some(existing) = cfg
-            .tools
-            .iter_mut()
-            .find(|t| t.source == tool.source && t.install_dir == tool.install_dir)
-        {
-            *existing = tool;
-        }
-        config::save(&cfg, &config_path)
-    })
-    .await;
-}
-
 /// 完整的检测/更新流程（运行在 `spawn_in` 出来的 async 任务里）。
 ///
 /// `target`：`None` 走「最新」分支（fetch_latest，含 up_to_date 早退）；`Some(tag)` 且
@@ -1898,7 +1847,6 @@ async fn run_update(
     pattern: Option<String>,
     current: Option<String>,
     ignored: Option<String>,
-    config_path: PathBuf,
     target: Option<String>,
 ) {
     let slug = name.clone();
@@ -1968,17 +1916,16 @@ async fn run_update(
             if let Some(row) = t.delegate_mut().rows.get_mut(row_ix) {
                 row.tool.last_checked = checked_at.clone();
             }
+            // 经单写者局部回写检查时间（串行落盘）。
+            if let Some(store) = t.delegate().config_store.clone() {
+                let (source, install_dir, checked_at) =
+                    (source.clone(), install_dir.clone(), checked_at.clone());
+                store.update(cx, move |s, cx| {
+                    s.patch_tool_version(&source, &install_dir, None, None, checked_at, cx)
+                });
+            }
             cx.notify();
         });
-        persist(
-            config_path.clone(),
-            source.clone(),
-            install_dir.clone(),
-            None,
-            None,
-            checked_at.clone(),
-        )
-        .await;
         // 直接进入安装尾段。
     } else {
         // 已忽略该 tag，或本地已是最新 → 视为「已最新」，不提示更新（C-003）。
@@ -1996,19 +1943,16 @@ async fn run_update(
                     ToolStatus::UpdateAvailable
                 };
             }
+            // 两种模式都记录「检查时间」——经单写者局部回写（串行落盘）。
+            if let Some(store) = t.delegate().config_store.clone() {
+                let (source, install_dir, checked_at) =
+                    (source.clone(), install_dir.clone(), checked_at.clone());
+                store.update(cx, move |s, cx| {
+                    s.patch_tool_version(&source, &install_dir, None, None, checked_at, cx)
+                });
+            }
             cx.notify();
         });
-
-        // 两种模式都记录「检查时间」。
-        persist(
-            config_path.clone(),
-            source.clone(),
-            install_dir.clone(),
-            None,
-            None,
-            checked_at.clone(),
-        )
-        .await;
 
         if mode == Mode::Check {
             if !up_to_date {
@@ -2131,30 +2075,30 @@ async fn run_update(
 
     // 5. 成功：落版本 + 重扫候选 exe（安装包内容可能变了，D-005），再回写 UI/磁盘。
     let normalized = version::normalize(&installed_tag);
-    let refreshed = {
-        let config_path = config_path.clone();
-        let source = source.clone();
-        let install_dir = install_dir.clone();
+    // 先取当前工具快照（从行），应用新版本字段，再在后台线程重扫候选（涉及目录扫描）。
+    let base = this
+        .update(cx, |t, _cx| {
+            t.delegate().rows.get(row_ix).map(|r| r.tool.clone())
+        })
+        .ok()
+        .flatten();
+    let refreshed = if let Some(mut tool) = base {
         let installed_tag = installed_tag.clone();
         let normalized = normalized.clone();
-        smol::unblock(move || {
-            let mut cfg = config::load(&config_path).unwrap_or_default();
-            let updated = cfg
-                .tools
-                .iter_mut()
-                .find(|t| t.source == source && t.install_dir == install_dir)
-                .map(|t| {
-                    t.current_tag = Some(installed_tag);
-                    t.current_version = Some(normalized);
-                    t.last_checked = checked_at.clone();
-                    // 安装目录内容已更新：重扫候选（保留仍可定位的 entry）。
-                    local_probe::refresh_candidates(t);
-                    t.clone()
-                });
-            let _ = config::save(&cfg, &config_path);
-            updated
-        })
-        .await
+        let checked_at = checked_at.clone();
+        Some(
+            smol::unblock(move || {
+                tool.current_tag = Some(installed_tag);
+                tool.current_version = Some(normalized);
+                tool.last_checked = checked_at;
+                // 安装目录内容已更新：重扫候选（保留仍可定位的 entry）。
+                local_probe::refresh_candidates(&mut tool);
+                tool
+            })
+            .await,
+        )
+    } else {
+        None
     };
 
     let _ = this.update(cx, |t, cx| {
@@ -2168,6 +2112,12 @@ async fn run_update(
             row.status = ToolStatus::UpToDate;
         }
         t.delegate_mut().sync_card(row_ix, cx);
+        // 经单写者 upsert 最新快照（含重扫后的 exes/entry），串行落盘。
+        if let (Some(store), Some(updated)) =
+            (t.delegate().config_store.clone(), refreshed.clone())
+        {
+            store.update(cx, move |s, cx| s.upsert_tool(updated, cx));
+        }
         cx.notify();
     });
 
