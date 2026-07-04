@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn zip_roundtrip_with_subdir() {
-        let base = std::env::temp_dir().join(format!("aforager_zip_test_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("upgrada_zip_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let archive = base.join("a.zip");
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_format() {
-        let base = std::env::temp_dir().join(format!("aforager_unk_test_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("upgrada_unk_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let archive = base.join("a.rar");

@@ -1109,7 +1109,7 @@ mod tests {
     #[test]
     fn resolve_entry_file_locks_directly() {
         // 选了具体文件 → 直接锁定，不做任何过滤（即便名字含 "update"）。
-        let dir = std::env::temp_dir().join(format!("aforager_resolve_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada_resolve_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("update.exe");
@@ -1120,7 +1120,7 @@ mod tests {
 
     #[test]
     fn resolve_entry_dir_scans_one_level() {
-        let dir = std::env::temp_dir().join(format!("aforager_resolve_dir_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada_resolve_dir_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tool.exe"), b"x").unwrap();

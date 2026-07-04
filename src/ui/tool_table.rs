@@ -1998,7 +1998,7 @@ async fn run_update(
 
     // 3. 流式下载（unbounded channel 回报进度，producer 在 unblock 里立即开跑）。
     let safe_name = slug.replace(['/', '\\', ':'], "-");
-    let tmp = std::env::temp_dir().join(format!("aforager-{safe_name}-{asset_name}"));
+    let tmp = std::env::temp_dir().join(format!("upgrada-{safe_name}-{asset_name}"));
     let (tx, rx) = smol::channel::unbounded::<downloader::Progress>();
     let dl = {
         let url = url.clone();

@@ -1,5 +1,5 @@
 [package]
-name = "aforager"
+name = "upgrada"
 version = "0.1.0"
 edition = "2024"
 description = "GitHub release 工具更新管家 / GitHub release update manager"

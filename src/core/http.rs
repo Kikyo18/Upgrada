@@ -20,7 +20,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const USER_AGENT: &str = concat!("aForager/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("Upgrada/", env!("CARGO_PKG_VERSION"));
 
 /// 全局共享 Agent（首次取用时构建，之后常驻整个进程生命周期）。
 ///

@@ -24,7 +24,7 @@ fn e2e_ripgrep_download_extract() {
     assert!(asset.name.to_lowercase().ends_with(".zip"));
 
     // 3. 流式下载（unbounded channel；producer 用 try_send，不会因未消费而阻塞）。
-    let dir = std::env::temp_dir().join("aforager_e2e");
+    let dir = std::env::temp_dir().join("upgrada_e2e");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let archive = dir.join(&asset.name);

@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn load_missing_returns_default() {
-        let dir = std::env::temp_dir().join(format!("aforager-cfg-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada-cfg-test-{}", std::process::id()));
         let path = dir.join("nonexistent.json");
         let cfg = load(&path).expect("缺失文件应回默认");
         assert!(cfg.tools.is_empty());
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn save_then_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("aforager-cfg-rt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada-cfg-rt-{}", std::process::id()));
         let path = dir.join("config.json");
         let mut cfg = AppConfig::default();
         cfg.mirror_prefix = Some("https://example.com/".into());
@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn window_size_roundtrip_and_backward_compat() {
         // 往返：写入窗口尺寸后能原样读回。
-        let dir = std::env::temp_dir().join(format!("aforager-cfg-winsize-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada-cfg-winsize-{}", std::process::id()));
         let path = dir.join("config.json");
         let mut cfg = AppConfig::default();
         cfg.window_size = Some((1280.0, 800.0));

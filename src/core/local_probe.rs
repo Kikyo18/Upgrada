@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn refresh_candidates_keeps_multiple_choice_when_valid() {
-        let dir = std::env::temp_dir().join(format!("aforager-local-probe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("upgrada-local-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tool.exe"), b"").unwrap();

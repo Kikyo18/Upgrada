@@ -746,7 +746,7 @@ impl ToolCard {
                                     .child("这个工具还没有本地版本记录"),
                             )
                             .child(div().text_size(px(style::font::PX_11)).text_color(muted).child(
-                                "先检查更新或检测本地版本，aForager 才能判断是否需要升级。",
+                                "先检查更新或检测本地版本，Upgrada 才能判断是否需要升级。",
                             ))
                             .child(
                                 h_flex()

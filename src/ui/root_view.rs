@@ -2716,7 +2716,7 @@ impl AppView {
                         div()
                             .text_size(px(style::font::PX_12_5))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("aForager"),
+                            .child("Upgrada"),
                     ),
             )
             // 右侧三键：最小化 / 最大化（最大化时换还原图标）/ 关闭。
@@ -3293,7 +3293,7 @@ impl AppView {
 
         // my.html `.page`：title 23/600 + about-tag 13 muted（最大宽 620）。
         page_shell()
-            .child(page_title("关于 aForager"))
+            .child(page_title("关于 Upgrada"))
             .child(
                 div()
                     .mb(px(22.))
@@ -3358,7 +3358,7 @@ impl AppView {
                                         )
                                         .child("GitHub")
                                         .on_click(|_ev, _window, cx| {
-                                            cx.open_url("https://github.com/yourusername/aForager");
+                                            cx.open_url("https://github.com/yourusername/Upgrada");
                                         })
                                         .into_any_element(),
                                 ),
