@@ -794,7 +794,9 @@ impl ToolCard {
         root.child(menu).into_any_element()
     }
 
-    /// 主菜单的一个导航项：图标 + 文案 +（值）+ chevR，点击切到子面板。
+    /// 主菜单的一个导航项：图标 + 文案 +（值）+（卡内导航项才有的）chevR。
+    /// chevR(`>`) 语义是「点进卡内子面板」，故仅卡内导航项（选择版本 / 查看更新日志）渲染；
+    /// 「编辑…」走 `request_edit` 跳出到独立模态、不进子面板，`…` 已表「打开对话框」，不加 `>`。
     fn nav_item(
         &self,
         id: &'static str,
@@ -840,12 +842,17 @@ impl ToolCard {
                         .child(v),
                 )
             })
-            .child(
-                Icon::empty()
-                    .path("icons/chevR.svg")
-                    .size(px(style::dims::ICON_SM))
-                    .text_color(faint),
-            )
+            // chevR(`>`) 仅给「卡内进子面板」的项（选择版本 / 查看更新日志）。
+            // 「编辑…」的 on_click 走 `request_edit` —— 关弹卡、弹独立编辑模态，并不进卡内子层级；
+            // `>` 会误读成「展开子菜单」，且与 `…`（打开对话框的通用约定）语义冲突，故去掉。
+            .when(!matches!(to, CardPanel::Edit), |this| {
+                this.child(
+                    Icon::empty()
+                        .path("icons/chevR.svg")
+                        .size(px(style::dims::ICON_SM))
+                        .text_color(faint),
+                )
+            })
             .on_click(cx.listener(move |this, _ev, _w, cx| {
                 if matches!(to, CardPanel::Edit) {
                     this.request_edit(cx);

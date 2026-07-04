@@ -144,8 +144,11 @@ pub mod dims {
     pub const LOGO_NAV_GAP: f32 = 16.;
 
     /// 展示 chip 内边距（HTML `.src-chip` padding 2·8）。
+    /// 竖距取 3（>HTML 字面 2）：HTML 里 chip 靠默认行高(~1.4)自然撑高，而本实现把行盒收紧到
+    /// `line_height(1.3)`（见 src_chip::display_chip）——补 1px 竖距把胶囊高度还原到设计稿在
+    /// 浏览器里的真实观感（≈20px），避免「字几乎贴边、盒子压扁」。
     pub const CHIP_PX: f32 = 8.;
-    pub const CHIP_PY: f32 = 2.;
+    pub const CHIP_PY: f32 = 3.;
     /// 源选择 pill 内边距（HTML `.esrc button` padding 6·12）。
     pub const SRC_PILL_PX: f32 = 12.;
     pub const SRC_PILL_PY: f32 = 6.;
@@ -255,6 +258,46 @@ pub mod table {
     /// 本就不该共用一个下限。这里按「该列内容最小宽 + 28 内距」分别取值，拖到最窄正好
     /// 卡在内容不溢出处；再配合单元格 `overflow_hidden` 裁剪兜底（动态超长内容也只在本格内裁掉）。
     pub const COL_MIN_W: [f32; 6] = [120., 92., 112., 108., 84., 112.];
+}
+
+/// 库页目录列表（`.dirlist` / `.dirrow`）刻度 —— 唯一真相源。
+///
+/// 它**不是** `table` 那种多列网格，而是双行卡片式行（名称 + 路径/描述），故自成一套刻度，
+/// 不复用 `table::*`。集中钉死避免数值散落在 `render_library_page` 内联漂移。
+///
+/// **等高保证**：每行强制 `min_h = ROW_MIN_H`，路径/描述用确定性 `line_height` 并各自单行
+/// 截断——无论有无描述、描述多长，所有行渲染高度恒等（见 `ROW_MIN_H` 推导）。
+pub mod dirlist {
+    /// 行上下内边距（HTML `.dirrow` `padding:12px …`）。
+    pub const ROW_PY: f32 = 12.;
+    /// 行左右内边距（HTML `.dirrow` `padding:… 15px`）。
+    pub const ROW_PX: f32 = 15.;
+    /// 行内三列（名称 / 路径体 / 操作）间距（HTML `.dirrow` `gap:14px`）。
+    pub const ROW_GAP: f32 = 14.;
+    /// 行最小高度 —— 等高基准。
+    ///
+    /// 推导：取「路径 + 描述」双行为最高形态。路径 `PX_12_5×PATH_LH≈17.5` + 描述
+    /// `DESC_MT(2) + PX_11×DESC_LH≈15.4` ≈ 34.9，加 `ROW_PY×2 = 24` ≈ 58.9 → 取 60。
+    /// 无描述行（仅路径单行，或 26px 图标）内容更矮，被 `min_h` 抬到同一 60px。
+    pub const ROW_MIN_H: f32 = 60.;
+    /// 路径行 line-height（确定性，喂上面推导）。
+    pub const PATH_LH: f32 = 1.4;
+    /// 描述行 line-height。
+    pub const DESC_LH: f32 = 1.4;
+    /// 描述行相对路径行的上间距（HTML `.ddesc` `margin-top:2px`）。
+    pub const DESC_MT: f32 = 2.;
+    /// 名称列（`.dname`）固定宽。
+    pub const NAME_W: f32 = 140.;
+    /// 名称列内 文件夹图标块（`.dico`）边长。
+    pub const ICO_BOX: f32 = 26.;
+    /// 图标块 ↔ 名称文字间距（`.dname` `gap:8px`）。
+    pub const NAME_GAP: f32 = 8.;
+    /// 操作按钮组（`.dacts`）按钮间距（HTML `gap:6px`）。
+    pub const ACTS_GAP: f32 = 6.;
+    /// 空态虚线框（`.dir-empty`）上下内边距。
+    pub const EMPTY_PY: f32 = 34.;
+    /// 空态虚线框左右内边距。
+    pub const EMPTY_PX: f32 = 20.;
 }
 
 /// 右键上下文菜单刻度 —— 路线 B 自绘 `.ctxmenu`（不用 gpui-component `PopupMenu`），

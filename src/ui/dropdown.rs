@@ -90,6 +90,13 @@ impl DropdownState {
         self.warmup_pending || self.progress > 0.001 || self.target > 0.001
     }
 
+    /// 是否处于「退场中」（target 已是关、但 progress 还没落到 0、动画在播）。
+    /// 供浮层在退场期放行捕获层点击——见 [`dropdown_overlay`] 的 `closing` gate
+    /// （同 `modal_shell` 的退场期放行：避免「关下拉后立刻点别处」那一击被还没卸载的捕获层吞掉）。
+    pub fn is_closing(&self) -> bool {
+        self.target <= 0.001 && self.progress > 0.001
+    }
+
     /// 改向到目标进度（1=展开，0=收起）。目标未变则不打断；变了则快照当前 progress 为新起点、
     /// 以此刻为过渡起点，并 bump `seq` 让 chevron 旋转重播。返回是否真的改了向。
     /// 从全关打开（target=1 且 progress≈0）时置预热帧。
@@ -495,12 +502,14 @@ where
         .into_any_element()
 }
 
-/// 菜单内分隔线（my.html `.set-divider`）：1px 高、左右留边的细线（如时区「跟随系统」与手动档之间）。
+/// 菜单内分隔线：1px 高、左右留边的细线（如时区「跟随系统」与手动档之间）。
+/// 上下留白保持克制，让它读作“线分隔”，而不是另起一组的大块留白隔离。
 pub fn dropdown_divider(color: Hsla) -> AnyElement {
     div()
         .h(px(1.))
-        .mx(px(7.))
-        .my(px(5.))
+        .flex_shrink_0()
+        .mx(px(9.))
+        .my(px(2.))
         .bg(color)
         .into_any_element()
 }
@@ -525,6 +534,7 @@ pub fn dropdown_overlay<V, F, FMenuH>(
     bounds: Bounds<Pixels>,
     items: Vec<AnyElement>,
     progress: f32,
+    closing: bool,
     menu: MenuStyle,
     menu_h: Option<f32>,
     on_close: F,
@@ -583,14 +593,20 @@ where
         .absolute()
         .inset_0()
         // 全屏捕获层：左/右键点空白处 → 关菜单。
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |v, _ev, window, cx| close_left(v, window, cx)),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |v, _ev, window, cx| on_close(v, window, cx)),
-        )
+        // **退场期（closing）放行**：菜单关闭是 120ms 动画，期间捕获层还全屏铺着。若仍拦截，
+        // 「关下拉后立刻点别处」那一击会落在还没卸载的捕获层上被吞（触发 on_close 对已关菜单无害、
+        // 但点击没到目标元素 → 得再点一次）。closing 时不挂 handler，让该击穿到下方目标。
+        // 同 `modal_shell` 退场期放行的同源修法。
+        .when(!closing, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _ev, window, cx| close_left(v, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _ev, window, cx| on_close(v, window, cx)),
+            )
+        })
         .child(
             deferred(
                 anchored()

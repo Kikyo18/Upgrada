@@ -1062,7 +1062,7 @@ impl AppView {
             }
             WhichDropdown::Timezone => {
                 let sel = self.timezone_sel_idx;
-                let divider_color = cx.theme().table_row_border;
+                let divider_color = cx.theme().border;
                 let mut items: Vec<AnyElement> = Vec::with_capacity(TIMEZONES.len() + 2);
                 // 首项：跟随系统（副说明=自动检测系统时区）。
                 items.push(dropdown_option(
@@ -1138,10 +1138,12 @@ impl AppView {
             priority: 1,
         };
         let menu_h = self.dropdown_mut(which).menu_h;
+        let closing = self.dropdown_mut(which).is_closing();
         Some(crate::ui::dropdown::dropdown_overlay(
             bounds,
             items,
             progress,
+            closing,
             menu,
             menu_h,
             |this: &mut Self, _w, cx| this.close_settings_menus(cx),
@@ -1279,10 +1281,12 @@ impl AppView {
         self.modal_fill = visual.card_fill;
 
         match which {
-            ActiveModal::DirForm => self.render_dir_modal_inner(visual, cx).into_any_element(),
+            ActiveModal::DirForm => self
+                .render_dir_modal_inner(visual, closing, cx)
+                .into_any_element(),
             // EditTool 及 None（卸载残影帧）都渲染编辑工具内容。
             _ => self
-                .render_edit_modal_inner(visual, window, cx)
+                .render_edit_modal_inner(visual, closing, window, cx)
                 .into_any_element(),
         }
     }
@@ -1292,6 +1296,7 @@ impl AppView {
     fn render_edit_modal_inner(
         &mut self,
         visual: ModalVisual,
+        closing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1345,6 +1350,7 @@ impl AppView {
             self.render_edit_form(cx).into_any_element(),
             footer,
             visual,
+            closing,
             Box::new(cx.listener(|this, _ev, _window, cx| {
                 this.request_close_edit_modal(cx);
             })),
@@ -1365,6 +1371,7 @@ impl AppView {
     fn render_dir_modal_inner(
         &mut self,
         visual: ModalVisual,
+        closing: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_new = self.dir_edit_idx.is_none();
@@ -1410,6 +1417,7 @@ impl AppView {
             self.render_dir_form(cx).into_any_element(),
             footer,
             visual,
+            closing,
             Box::new(cx.listener(|this, _ev, _window, cx| {
                 this.request_close_edit_modal(cx);
             })),
@@ -1847,10 +1855,12 @@ impl AppView {
             priority: 2,
         };
         let menu_h = self.exe_dd.menu_h;
+        let closing = self.exe_dd.is_closing();
         Some(crate::ui::dropdown::dropdown_overlay(
             bounds,
             items,
             progress,
+            closing,
             menu,
             menu_h,
             |this: &mut Self, _w, cx| this.close_exe_menu(cx),
@@ -3092,11 +3102,12 @@ impl AppView {
 
         // 目录列表区：对齐 my.html `.dirlist`——外层 1px 框 + r-lg 圆角 + overflow hidden；
         // 每行 `.dirrow`（首行无上边框，其余 border-top 分隔，hover 底）。空态用虚线框占位。
+        // 刻度全走 `style::dirlist`（唯一真相源），不再内联魔数。
         let body: AnyElement = if self.config.install_dirs.is_empty() {
             // `.dir-empty`：虚线框 + 居中 faint 文案。
             div()
-                .py(px(34.))
-                .px(px(20.))
+                .py(px(style::dirlist::EMPTY_PY))
+                .px(px(style::dirlist::EMPTY_PX))
                 .rounded(px(style::radius::LG))
                 .border_1()
                 .border_dashed()
@@ -3117,10 +3128,11 @@ impl AppView {
                 let desc = d.description.clone();
                 // `.dirrow`：gap 14、padding 12/15、items center；非首行加 border-top。
                 let mut dbody = v_flex().flex_1().min_w_0().child(
-                    // `.dpath`：mono 12 muted，省略号（单行不换行）。
+                    // `.dpath`：mono 12.5 muted，单行不换行 + 省略号；确定性 line-height（喂等高推导）。
                     div()
                         .font_family("monospace")
                         .text_size(px(style::font::PX_12_5))
+                        .line_height(relative(style::dirlist::PATH_LH))
                         .text_color(muted)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -3128,35 +3140,42 @@ impl AppView {
                         .child(path),
                 );
                 if !desc.is_empty() {
-                    // `.ddesc`：11 faint，间距 2。
+                    // `.ddesc`：11 faint，上间距 2；同样单行截断——保证行高不随描述长短变化。
                     dbody = dbody.child(
                         div()
-                            .mt(px(2.))
+                            .mt(px(style::dirlist::DESC_MT))
                             .text_size(px(style::font::PX_11))
+                            .line_height(relative(style::dirlist::DESC_LH))
                             .text_color(faint)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(SharedString::from(desc)),
                     );
                 }
                 let row =
                     h_flex()
                         .items_center()
-                        .gap(px(14.))
-                        .py(px(12.))
-                        .px(px(15.))
+                        // 等高基准：所有行强制 `min_h`，无描述行（仅路径单行/26px 图标）被抬到
+                        // 与「路径 + 描述」双行同高，列表观感整齐（见 style::dirlist::ROW_MIN_H）。
+                        .min_h(px(style::dirlist::ROW_MIN_H))
+                        .gap(px(style::dirlist::ROW_GAP))
+                        .py(px(style::dirlist::ROW_PY))
+                        .px(px(style::dirlist::ROW_PX))
                         .when(ix > 0, |r| r.border_t_1().border_color(row_border))
                         .hover(move |s| s.bg(hover_bg))
                         // `.dname`：140px 固定 + dico 文件夹图标块（26×26 r-sm secondary 底 + 1px row-border）+ 名称 13/600。
                         .child(
                             h_flex()
-                                .w(px(140.))
+                                .w(px(style::dirlist::NAME_W))
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(style::dirlist::NAME_GAP))
                                 .text_size(px(style::font::STRONG))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(
                                     div()
-                                        .size(px(26.))
+                                        .size(px(style::dirlist::ICO_BOX))
                                         .flex_shrink_0()
                                         .rounded(px(style::radius::SM))
                                         .bg(ico_bg)
@@ -3181,7 +3200,7 @@ impl AppView {
                         .child(
                             h_flex()
                                 .flex_shrink_0()
-                                .gap(px(6.))
+                                .gap(px(style::dirlist::ACTS_GAP))
                                 .child(
                                     btn(("edit-dir", ix))
                                         .sm()
@@ -3575,6 +3594,7 @@ fn modal_shell(
     body: AnyElement,
     footer: AnyElement,
     visual: ModalVisual,
+    closing: bool,
     on_close: ModalCloseHandler,
     cx: &App,
 ) -> impl IntoElement {
@@ -3609,8 +3629,14 @@ fn modal_shell(
                 .justify_center()
                 // 不允许点遮罩（卡片外）关闭：模态须经 ✕ / 取消 显式关闭。遮罩仍吞掉 mouse_down，
                 // 防止点击穿透到背后的表格/工具栏（空 handler 即拦截，不再调 close）。
-                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
-                    cx.stop_propagation();
+                // **退场期（closing）放行**：关闭是 440ms 动画，期间 active_modal 仍非 None、本拦截层
+                // 还挂在树上。若仍拦截，「点 X 后立刻点编辑」那一击会落在正淡出的透明层上被吃掉 →
+                // 按钮失灵。closing 时去掉 handler，让该击穿到下方编辑按钮 → open_*_form →
+                // retarget(1.0) 把退场平滑反转重开（见 ModalAnim::retarget 中途反向续接）。
+                .when(!closing, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                        cx.stop_propagation();
+                    })
                 })
                 .child(
                     // 对话框本身即 flex 竖列：头部 / 可滚动表单 / 底部按钮三段。

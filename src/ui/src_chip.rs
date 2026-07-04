@@ -80,6 +80,10 @@ pub fn src_chip(label: impl Into<SharedString>, variant: SrcChipVariant, cx: &Ap
 }
 
 /// `.src-chip`：浅灰底 + 灰字 + 1px 描边 + 胶囊圆角 + 11px，纯文字、无图标。
+///
+/// 行高取 `1.3`（非 `1.0`）：HTML `.src-chip` 靠默认行高(~1.4)撑出协调胶囊高度，若收紧到
+/// `1.0` 则行盒贴字号(11px)、叠上薄竖距后盒子被压扁。`1.3` + `CHIP_PY=3` 还原 ≈20px 舒展高度。
+/// chip 作为 flex item 居中靠 `items_center`，与行高解耦——加高行盒只影响盒高、不破坏垂直居中。
 fn display_chip(label: SharedString, border: Hsla, bg: Hsla, fg: Hsla) -> Div {
     h_flex()
         .items_center()
@@ -91,7 +95,7 @@ fn display_chip(label: SharedString, border: Hsla, bg: Hsla, fg: Hsla) -> Div {
         .bg(bg)
         .text_color(fg)
         .text_size(px(font::PX_11))
-        .line_height(gpui::relative(1.))
+        .line_height(gpui::relative(1.3))
         .child(label)
 }
 
